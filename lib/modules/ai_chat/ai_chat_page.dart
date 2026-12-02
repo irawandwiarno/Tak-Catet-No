@@ -1,0 +1,1416 @@
+import 'dart:math' as math;
+import 'package:dio/dio.dart';
+import 'package:jatah/app/imports.dart';
+import 'package:jatah/core/utils/calc.dart';
+import 'package:jatah/data/remote/ai_config.dart';
+import 'package:jatah/data/remote/gemini_client.dart';
+import 'package:jatah/domain/engine/runway_calc.dart';
+import 'package:uuid/uuid.dart';
+
+class DraftTx {
+  DraftTx(
+      {required this.kind,
+      required this.amount,
+      this.categoryId,
+      required this.date,
+      this.note = '',
+      this.wallet,
+      this.from,
+      this.to,
+      this.action = 'create',
+      this.targetTxId,
+      this.reason});
+  final String kind; // expense | income | transfer
+  final int amount;
+  String? categoryId;
+  final DateTime date;
+  final String note;
+  final String? wallet;
+  final String? from;
+  final String? to;
+  String action; // create | edit | delete
+  String? targetTxId;
+  String? reason;
+  final state = 'pending'.obs; // pending | saving | saved | cancelled | edited
+  final idem = const Uuid().v4();
+  String? txId;
+}
+
+class ChatMessage {
+  ChatMessage(this.role, this.text,
+      {this.drafts = const [], this.error = false, this.retryText});
+  final String role; // user | assistant
+  final String text;
+  final List<DraftTx> drafts;
+  final bool error;
+  final String? retryText;
+}
+
+int _lev(String a, String b) {
+  final dp =
+      List.generate(a.length + 1, (i) => List<int>.filled(b.length + 1, 0));
+  for (var i = 0; i <= a.length; i++) {
+    dp[i][0] = i;
+  }
+  for (var j = 0; j <= b.length; j++) {
+    dp[0][j] = j;
+  }
+  for (var i = 1; i <= a.length; i++) {
+    for (var j = 1; j <= b.length; j++) {
+      dp[i][j] = math.min(math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1),
+          dp[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+class ChatController extends GetxController {
+  final core = Get.find<CoreController>();
+  final messages = <ChatMessage>[].obs;
+  final sending = false.obs;
+  final _client = GeminiClient();
+  CancelToken? _requestToken;
+  bool _stopRequested = false;
+  String _session = 'default';
+  DateTime? _lastCall;
+
+  // ── Pemilihan model (dipakai composer chat & Pengaturan) ──
+  final aiModel = 'gemini-2.5-flash'.obs;
+  final models = <String>[].obs;
+  final modelsLoading = false.obs;
+  final modelsError = RxnString();
+
+  Future<void> _loadModelSetting() async {
+    aiModel.value =
+        (await core.engine.getSetting('ai_model')) ?? 'gemini-2.5-flash';
+  }
+
+  /// Ambil daftar model dari API (di-cache; [force] untuk muat ulang).
+  Future<void> loadModels({bool force = false}) async {
+    if (modelsLoading.value || (models.isNotEmpty && !force)) return;
+    modelsLoading.value = true;
+    modelsError.value = null;
+    try {
+      final key = await AiConfig.key();
+      if (key == null || key.isEmpty) {
+        modelsError.value = 'Isi API key Gemini di Pengaturan dulu.';
+        return;
+      }
+      models.assignAll(await _client.listModels(key));
+      if (models.isEmpty) modelsError.value = 'Tidak ada model tersedia.';
+    } on AiException catch (e) {
+      modelsError.value = e.message;
+    } catch (_) {
+      modelsError.value = 'Gagal memuat daftar model.';
+    } finally {
+      modelsLoading.value = false;
+    }
+  }
+
+  Future<void> setModel(String m) async {
+    aiModel.value = m;
+    await core.engine.setSetting('ai_model', m);
+  }
+
+  @override
+  void onInit() {
+    super.onInit();
+    _init();
+  }
+
+  Future<void> _init() async {
+    await _loadModelSetting();
+    _session = await core.repo.ensureSession();
+    final old = await core.repo.lastMessages(_session);
+    for (final m in old) {
+      messages.add(ChatMessage(m['role'] as String, m['content'] as String));
+    }
+    if (messages.isEmpty) {
+      messages.add(ChatMessage('assistant',
+          'Halo! Catat pengeluaran, pemasukan, transfer, atau tanya "sisa jatah?". AI juga bisa membantu edit/hapus riwayat dengan konfirmasi.'));
+    }
+  }
+
+  DateTime get _today =>
+      effectiveDate(DateTime.now(), core.plan.value?.boundaryHour ?? 0);
+
+  Future<void> _say(String text,
+      {List<DraftTx> drafts = const [],
+      bool error = false,
+      String? retryText}) async {
+    messages.add(ChatMessage('assistant', text,
+        drafts: drafts, error: error, retryText: retryText));
+    await core.repo.saveMessage(_session, 'assistant', text);
+  }
+
+  Future<void> send(String raw) async {
+    final text = raw.trim();
+    if (text.isEmpty || sending.value) return;
+    messages.add(ChatMessage('user', text));
+    await core.repo.saveMessage(_session, 'user', text);
+    sending.value = true;
+    _stopRequested = false;
+    try {
+      // 1) Parser lokal: cepat, gratis, offline (§13.5)
+      final parsed = LocalParser.parse(text, _today);
+      if (parsed != null && parsed.confidence >= 0.8) {
+        final d = DraftTx(
+            kind: parsed.kind,
+            amount: parsed.amount,
+            categoryId: parsed.categoryId,
+            date: parsed.date,
+            note: parsed.note,
+            wallet: parsed.wallet,
+            from: parsed.from,
+            to: parsed.to);
+        await _say(_draftSentence(d), drafts: [d]);
+        return;
+      }
+      // 2) Gemini bila diaktifkan & ada key
+      final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
+      final key = await AiConfig.key();
+
+      debugPrint(
+          'AI enabled=$enabled, adaKey=${key != null && key.isNotEmpty}');
+      if (_stopRequested) {
+        await _say('Permintaan AI dihentikan.');
+        return;
+      }
+      if (enabled && key != null && key.isNotEmpty) {
+        if (_lastCall != null &&
+            DateTime.now().difference(_lastCall!).inMilliseconds < 5000) {
+          await _say('Pelan-pelan ya, coba lagi sebentar lagi.');
+          return;
+        }
+        await _runGemini(text, key);
+        return;
+      }
+      // 3) Jawaban lokal dari DB
+      await _say(await _localAnswer(text));
+    } catch (e) {
+      await _say('Maaf, ada kendala: $e', error: true);
+    } finally {
+      _requestToken = null;
+      sending.value = false;
+    }
+  }
+
+  Future<void> retry(String text) async {
+    if (sending.value) return;
+    sending.value = true;
+    _stopRequested = false;
+    try {
+      final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
+      final key = await AiConfig.key();
+      if (!enabled || key == null || key.isEmpty) {
+        await _say('AI belum aktif atau API key belum tersedia.', error: true);
+        return;
+      }
+      await _runGemini(text, key);
+    } catch (e) {
+      await _say('Gagal mencoba ulang: $e', error: true, retryText: text);
+    } finally {
+      _requestToken = null;
+      sending.value = false;
+    }
+  }
+
+  Future<void> _runGemini(String text, String key) async {
+    _lastCall = DateTime.now();
+    final cancelToken = CancelToken();
+    _requestToken = cancelToken;
+    try {
+      await _askGemini(text, key, cancelToken);
+    } on AiCancelledException {
+      await _say('Permintaan AI dihentikan.');
+    } on AiException catch (e) {
+      debugPrint('Gemini gagal: ${e.message}');
+      await _say(e.message, error: true, retryText: e.retryable ? text : null);
+    } catch (e) {
+      await _say('Maaf, ada kendala: $e', error: true, retryText: text);
+    } finally {
+      _requestToken = null;
+    }
+  }
+
+  void stop() {
+    _stopRequested = true;
+    final token = _requestToken;
+    if (token != null && !token.isCancelled) {
+      token.cancel('Dihentikan pengguna');
+    }
+  }
+
+  String _draftSentence(DraftTx d) {
+    switch (d.kind) {
+      case 'income':
+        return 'Catat pemasukan ${Money.fmt(d.amount)} ke ${WalletMeta.of(d.wallet ?? 'main').name}. Simpan?';
+      case 'transfer':
+        return 'Transfer ${Money.fmt(d.amount)} dari ${WalletMeta.of(d.from!).name} ke ${WalletMeta.of(d.to!).name}. Simpan?';
+      default:
+        return 'Catat ${d.note} ${Money.fmt(d.amount)}${d.wallet != null ? ' dari ${WalletMeta.of(d.wallet!).name}' : ''}. Simpan?';
+    }
+  }
+
+  Future<String> _localAnswer(String text) async {
+    final t = text.toLowerCase();
+    final today = ymd(_today);
+    if (t.contains('pengeluaran') ||
+        t.contains('boros') ||
+        t.contains('habis berapa')) {
+      String from = today;
+      String label = 'hari ini';
+      if (t.contains('minggu')) {
+        from = ymd(addDays(_today, -6));
+        label = '7 hari terakhir';
+      } else if (t.contains('bulan')) {
+        from = ymd(DateTime(_today.year, _today.month, 1));
+        label = 'bulan ini';
+      } else if (core.period.value != null && !t.contains('hari ini')) {
+        from = ymd(core.period.value!.startDate);
+        label = 'periode ini';
+      }
+      final total = await core.repo.expenseTotal(from, today);
+      final cats = await core.repo.categoryBreakdown(from, today);
+      final top = cats.isEmpty
+          ? ''
+          : ' Terbesar: ${cats.first['name']} (${Money.fmt(cats.first['total'] as int)}).';
+      return 'Pengeluaran $label: ${Money.fmt(total)}.$top';
+    }
+    if (t.contains('cukup') ||
+        t.contains('bertahan') ||
+        t.contains('berapa hari') ||
+        t.contains('modal')) {
+      final plan = core.plan.value;
+      if (plan == null || plan.amount == 0) {
+        return 'Belum ada pengaturan jatah.';
+      }
+      final r = RunwayCalc.compute(plan, _today, core.main.value);
+      return 'Utama ${Money.fmt(core.main.value)} cukup mengisi ${r.fullPeriods} periode lagi '
+          '(${Money.fmt(plan.amount)}/periode), jadi jatah aman s/d ${fmtDate(r.fundedUntil)} '
+          '(${r.days} hari termasuk hari ini). Tabungan tidak dihitung.';
+    }
+    if (t.contains('saldo') ||
+        t.contains('tabungan') ||
+        t.contains('utama') ||
+        t.contains('total')) {
+      return 'Utama ${Money.fmt(core.main.value)} · Jatah ${Money.fmt(core.allowance.value)} · Tabungan ${Money.fmt(core.savings.value)}. Total ${Money.fmt(core.total)}.';
+    }
+    if (t.contains('jatah') || t.contains('sisa')) {
+      final p = core.period.value;
+      final budget = (p?.budgetAmount ?? 0) + (p?.topupAmount ?? 0);
+      return 'Sisa jatahmu ${Money.fmt(core.allowance.value)} dari ${Money.fmt(budget)}.';
+    }
+    return 'Aku bisa mencatat ("makan 15k", "+500k ke utama", "transfer 50rb dari utama ke tabungan") dan menjawab "sisa jatah?", "pengeluaran minggu ini". Untuk cari/edit/hapus riwayat dengan AI, aktifkan AI lewat API key di Pengaturan.';
+  }
+
+  /// Snapshot keuangan ringkas (teks polos, bukan JSON) agar hemat token.
+  /// Dikirim di setiap request sehingga pertanyaan saldo/jatah/estimasi
+  /// terjawab tanpa tool round-trip.
+  Future<String> _snapshot() async {
+    final b = await core.engine.balances();
+    final plan = await core.engine.activePlan();
+    final period = plan == null ? null : await core.engine.openPeriod(plan.id);
+    final today = effectiveDate(DateTime.now(), plan?.boundaryHour ?? 0);
+    final t = ymd(today);
+    final main = b['main'] ?? 0,
+        jatah = b['allowance'] ?? 0,
+        tab = b['savings'] ?? 0;
+    final spentToday = await core.repo.expenseTotal(t, t);
+    final spent7 = await core.repo.expenseTotal(ymd(addDays(today, -6)), t);
+    final spentMonth = await core.repo
+        .expenseTotal(ymd(DateTime(today.year, today.month, 1)), t);
+    final avg7 = (spent7 / 7).round();
+    final lines = <String>[
+      'DATA KEUANGAN (Rupiah, akurat, hari ini $t ${fmtDate(today).split(',').first})',
+      'Saldo: Utama $main | Jatah $jatah | Tabungan $tab | Total ${main + jatah + tab}',
+      'Keluar: hari ini $spentToday | 7 hari $spent7 (rata2 $avg7/hari) | bulan ini $spentMonth',
+    ];
+    if (plan == null || plan.amount <= 0) {
+      lines.add('Plan jatah: belum diatur.');
+    } else {
+      final perDay = plan.amount / plan.approxDays;
+      lines.add(
+          'Plan: ${plan.label} ${plan.amount}/periode (${plan.approxDays} hari). '
+          'Setara ${perDay.round()}/hari, ${(perDay * 7).round()}/minggu, ${(perDay * 30).round()}/bulan. '
+          'Tiap awal periode Jatah diisi dari Utama.');
+      if (period != null) {
+        final last = addDays(period.endDate, -1);
+        final daysLeft = diffDays(last, today) + 1;
+        final budget = period.budgetAmount + period.topupAmount;
+        lines.add('Periode berjalan: ${ymd(period.startDate)} s/d ${ymd(last)} '
+            '(sisa $daysLeft hari), budget $budget, terpakai ${period.spentTotal}, '
+            'sisa Jatah $jatah${daysLeft > 1 ? ' (≈${(jatah / daysLeft).round()}/hari)' : ''}.');
+      }
+      final r = RunwayCalc.compute(plan, today, main);
+      lines.add(
+          'Estimasi Utama (pakai plan): cukup ${r.fullPeriods} periode lagi, '
+          'jatah terdanai s/d ${ymd(r.fundedUntil)} = ${r.days} hari termasuk hari ini, '
+          'sisa Utama ${r.remainder}. Tabungan tidak dihitung.');
+      if (avg7 > 0) {
+        lines.add('Estimasi pakai rata2 7 hari: (Utama+Jatah)/$avg7 = '
+            '${((main + jatah) / avg7).toStringAsFixed(1)} hari.');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  Set<String> _transactionToolsFor(String text) {
+    final lower = text.toLowerCase();
+    final question = RegExp(
+            r'(\?|\b(berapa|kapan|apakah|gimana|bagaimana|cukup|bisa|sisa|total|rata|analisis|banding|habis)\b)')
+        .hasMatch(lower);
+    final delete = RegExp(r'\b(hapus|delete|batalkan|batal)\b').hasMatch(lower);
+    final edit = RegExp(r'\b(edit|ubah|ganti|koreksi)\b').hasMatch(lower);
+    final transfer =
+        RegExp(r'\b(transfer|trasfer|pindah(kan)?)\b').hasMatch(lower);
+    final income = lower.trimLeft().startsWith('+') ||
+        RegExp(r'\b(pemasukan|gaji|gajian|pendapatan|terima uang|dapat uang)\b')
+            .hasMatch(lower);
+    final expense =
+        RegExp(r'\b(cat(at|atkan)?|makan|minum|jajan|kopi|bensin|beli|belanja|bayar)\b')
+                .hasMatch(lower) ||
+            (!question &&
+                LocalParser.parseAmount(text) != null &&
+                !RegExp(r'\b(riwayat|transaksi|cari|terakhir)\b')
+                    .hasMatch(lower));
+    final history = delete ||
+        edit ||
+        (!expense &&
+            !income &&
+            !transfer &&
+            RegExp(r'\b(riwayat|transaksi|cari|terakhir)\b').hasMatch(lower));
+    return {
+      // Tool baca selalu tersedia: deklarasinya kecil.
+      'get_spending',
+      'calculate',
+      if (expense && !history && !income && !transfer) 'create_expense',
+      if (income && !history) 'create_income',
+      if (transfer && !history) 'transfer_money',
+      if (history) 'search_transactions',
+      if (delete) 'delete_transaction',
+      if (edit) 'edit_transaction',
+    };
+  }
+
+  Future<void> _askGemini(
+      String text, String key, CancelToken cancelToken) async {
+    final enabledTools = _transactionToolsFor(text);
+    final writes = enabledTools.any((t) =>
+        t.startsWith('create_') ||
+        t == 'transfer_money' ||
+        t == 'search_transactions');
+    final system = [
+      'Kamu Asisten Jatah, asisten keuangan pribadi. Bahasa Indonesia, singkat, ramah, maks 4 kalimat. Format uang Rp1.500.000.',
+      'Kamu PUNYA akses data pengguna di DATA KEUANGAN di bawah; jawab saldo/jatah/estimasi langsung dari sana. Jangan bilang tidak tahu saldo.',
+      'Untuk hitungan yang tidak ada di data (mis. bertahan berapa hari jika belanja X/hari, target nabung), pakai calculate; jangan hitung di kepala. Tunjukkan rumus singkatnya.',
+      'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai get_spending. Jangan mengarang angka.',
+      if (writes)
+        'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
+      if (enabledTools.contains('create_expense'))
+        'Pengeluaran: wallet_code auto (Jatah→Tabungan→Utama) kecuali dompet disebut. Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
+      await _snapshot(),
+    ].join('\n');
+    final allMessages = messages.toList();
+    final currentIndex =
+        allMessages.lastIndexWhere((m) => m.role == 'user' && m.text == text);
+    final previous = allMessages
+        .take(currentIndex < 0 ? allMessages.length : currentIndex)
+        .where((m) =>
+            !m.error &&
+            !(m.role == 'assistant' && m.text.startsWith('Halo!')) &&
+            !m.text.startsWith('✅'))
+        .toList();
+    final recent =
+        previous.length > 4 ? previous.sublist(previous.length - 4) : previous;
+    final history = [
+      for (final m in recent)
+        {
+          'role': m.role == 'user' ? 'user' : 'model',
+          'text': m.text.length > 200 ? m.text.substring(0, 200) : m.text
+        },
+    ];
+    final model = aiModel.value;
+    final pending = <DraftTx>[];
+    final searchedIds = <String>{};
+    late final AiReply r;
+    try {
+      r = await _client.ask(
+          apiKey: key,
+          model: model,
+          systemPrompt: system,
+          history: history,
+          userText: text,
+          cancelToken: cancelToken,
+          enabledTools: enabledTools,
+          onToolCall: (name, args) =>
+              _handleToolCall(name, args, pending, searchedIds, text));
+    } on AiCancelledException {
+      await _say('Permintaan AI dihentikan.', drafts: pending);
+      return;
+    } on AiException catch (e) {
+      if (pending.isEmpty) rethrow;
+      await _say('${e.message} Draft aksi tetap menunggu konfirmasi.',
+          drafts: pending, error: true);
+      return;
+    }
+    await _say(
+        r.reply.isEmpty ? 'Maaf, aku kurang paham. Bisa diulang?' : r.reply,
+        drafts: pending);
+  }
+
+  Future<Map<String, Object?>> _handleToolCall(
+      String name,
+      Map<String, dynamic> args,
+      List<DraftTx> pending,
+      Set<String> searchedIds,
+      String userText) async {
+    if (name == 'calculate') {
+      final expr = '${args['expression'] ?? ''}';
+      final v = Calc.eval(expr);
+      if (v == null) return {'ok': false, 'message': 'Ekspresi tidak valid.'};
+      return {
+        'ok': true,
+        'expression': expr,
+        'result': v == v.roundToDouble()
+            ? v.toInt()
+            : double.parse(v.toStringAsFixed(2)),
+      };
+    }
+
+    if (name == 'get_spending') {
+      final re = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+      final from = '${args['from'] ?? ''}';
+      var to = '${args['to'] ?? ''}';
+      if (!re.hasMatch(from))
+        return {'ok': false, 'message': 'from harus YYYY-MM-DD.'};
+      if (!re.hasMatch(to)) to = ymd(_today);
+      final days = diffDays(parseYmd(to), parseYmd(from)) + 1;
+      if (days < 1 || days > 3660) {
+        return {'ok': false, 'message': 'Rentang tanggal tidak valid.'};
+      }
+      final sum =
+          await core.repo.transactionSummary(QueryFilter(from: from, to: to));
+      final cats = await core.repo.categoryBreakdown(from, to);
+      final out = sum['tout'] as int? ?? 0;
+      return {
+        'ok': true,
+        'from': from,
+        'to': to,
+        'days': days,
+        'expense_total': out,
+        'income_total': sum['tin'] as int? ?? 0,
+        'daily_avg_expense': (out / days).round(),
+        'by_category': {
+          for (final c in cats.take(8)) '${c['name']}': c['total'],
+        },
+      };
+    }
+
+    if (name == 'create_expense') {
+      final d = _validate({
+        ...args,
+        'kind': 'expense',
+        'wallet_code':
+            LocalParser.resolveExpenseWallet(userText, args['wallet_code']),
+      });
+      if (d == null)
+        return {'ok': false, 'message': 'Data transaksi tidak valid.'};
+      pending.add(d);
+      return {
+        'ok': true,
+        'message': 'Draft siap menunggu konfirmasi pengguna.'
+      };
+    }
+
+    if (name == 'create_income') {
+      final d = _validate({...args, 'kind': 'income'});
+      if (d == null)
+        return {'ok': false, 'message': 'Data transaksi tidak valid.'};
+      pending.add(d);
+      return {
+        'ok': true,
+        'message': 'Draft siap menunggu konfirmasi pengguna.'
+      };
+    }
+
+    if (name == 'transfer_money') {
+      final d = _validate({...args, 'kind': 'transfer'});
+      if (d == null)
+        return {'ok': false, 'message': 'Detail transfer tidak valid.'};
+      pending.add(d);
+      return {
+        'ok': true,
+        'message': 'Draft transfer siap menunggu konfirmasi pengguna.'
+      };
+    }
+
+    if (name == 'search_transactions') {
+      final query = (args['query'] as String? ?? '').trim();
+      final rows =
+          await core.repo.transactions(QueryFilter(q: query), limit: 20);
+      final matches =
+          rows.where((r) => r['status'] == 'posted').take(10).toList();
+      searchedIds.addAll(matches.map((r) => r['id'] as String));
+      return {
+        'transactions': [
+          for (final r in matches)
+            {
+              'transaction_id': r['id'],
+              'type': r['type'],
+              'amount': r['amount'],
+              'note': r['note'],
+              'category': r['cname'],
+              'date': r['local_date'],
+              'wallets': [
+                for (final e in (r['entries'] as List).cast<DbRow>())
+                  {
+                    'wallet': e['wallet_id'],
+                    'direction': e['direction'],
+                    'amount': e['amount']
+                  }
+              ]
+            }
+        ]
+      };
+    }
+
+    final targetId = args['transaction_id'];
+    if (targetId is! String || !searchedIds.contains(targetId)) {
+      return {
+        'ok': false,
+        'message':
+            'Transaksi harus ditemukan melalui pencarian riwayat pada permintaan ini.'
+      };
+    }
+    final row = await core.repo.txDetail(targetId);
+    if (row == null || row['status'] != 'posted') {
+      return {
+        'ok': false,
+        'message': 'Transaksi tidak ditemukan atau sudah dibatalkan.'
+      };
+    }
+
+    if (name == 'delete_transaction') {
+      final type = row['type'] as String;
+      if (type.startsWith('rollover') || type == 'refund') {
+        return {
+          'ok': false,
+          'message': 'Transaksi sistem ini tidak dapat dibatalkan.'
+        };
+      }
+      pending.add(DraftTx(
+        kind: type,
+        amount: row['amount'] as int,
+        date: parseYmd(row['local_date'] as String),
+        note: (row['note'] as String?) ?? '',
+        action: 'delete',
+        targetTxId: targetId,
+        reason: (args['reason'] as String?) ?? 'Dihapus lewat asisten',
+      ));
+      return {
+        'ok': true,
+        'message':
+            'Pembatalan disiapkan. Dana akan dikembalikan setelah pengguna konfirmasi.'
+      };
+    }
+
+    if (name == 'edit_transaction') {
+      final type = row['type'] as String;
+      if (type != 'expense' && type != 'income' && type != 'transfer') {
+        return {
+          'ok': false,
+          'message': 'Jenis transaksi ini tidak dapat diedit.'
+        };
+      }
+      final amountValue = args['amount'];
+      final amount = amountValue == null
+          ? row['amount'] as int
+          : (amountValue is num
+              ? amountValue.toInt()
+              : int.tryParse('$amountValue'));
+      if (amount == null || amount < 1 || amount > Money.max) {
+        return {'ok': false, 'message': 'Nominal baru tidak valid.'};
+      }
+      final entries = (row['entries'] as List).cast<DbRow>();
+      String? transferWallet(String direction) {
+        for (final entry in entries) {
+          if (entry['direction'] == direction) {
+            return entry['wallet_id'] as String;
+          }
+        }
+        return null;
+      }
+
+      final requested = <String, dynamic>{
+        'kind': type,
+        'amount': amount,
+        'note': args['note'] ?? row['note'] ?? '',
+        'category_name': args['category_name'] ?? row['cname'] ?? '',
+        'local_date': args['local_date'] ?? row['local_date'],
+        if (type == 'expense')
+          'wallet_code': LocalParser.explicitWallet(userText) ??
+              (row['funding_mode'] == 'single' ? row['target_wallet'] : 'auto'),
+        if (type == 'income')
+          'wallet_code': args['wallet_code'] ?? row['target_wallet'] ?? 'main',
+        if (type == 'transfer') ...{
+          'from': args['from'] ?? transferWallet('out'),
+          'to': args['to'] ?? transferWallet('in'),
+        },
+      };
+      final edited = _validate(requested);
+      if (edited == null)
+        return {'ok': false, 'message': 'Perubahan tidak valid.'};
+      edited
+        ..action = 'edit'
+        ..targetTxId = targetId
+        ..categoryId = type == 'income'
+            ? row['category_id'] as String?
+            : edited.categoryId;
+      pending.add(edited);
+      return {
+        'ok': true,
+        'message':
+            'Perubahan disiapkan. Pengguna harus mengonfirmasi sebelum disimpan.'
+      };
+    }
+
+    return {'ok': false, 'message': 'Aksi tidak dikenal.'};
+  }
+
+  /// Validasi klien: jangan percaya model (§13.4).
+  DraftTx? _validate(Map<String, dynamic> d) {
+    final kind = d['kind'];
+    if (kind != 'expense' && kind != 'income' && kind != 'transfer') {
+      return null;
+    }
+    final a = d['amount'];
+    final amount = a is num ? a.toInt() : int.tryParse('$a');
+    if (amount == null || amount < 1 || amount > Money.max) return null;
+    String? wallet(dynamic v) =>
+        (v == 'main' || v == 'allowance' || v == 'savings')
+            ? v as String
+            : null;
+    var date = _today;
+    final ds = d['local_date'];
+    if (ds is String && RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(ds)) {
+      final p = parseYmd(ds);
+      if (!p.isAfter(_today) &&
+          p.millisecondsSinceEpoch >=
+              (core.plan.value?.startAt ?? 0) - 86400000) {
+        date = p;
+      }
+    }
+    String? cat;
+    if (kind == 'expense') {
+      final name = d['category_name'] is String
+          ? (d['category_name'] as String).toLowerCase()
+          : '';
+      cat = 'c_other';
+      var best = 3;
+      for (final c in core.categoriesFor('expense')) {
+        final dist = _lev(name, (c['name'] as String).toLowerCase());
+        if (dist < best) {
+          best = dist;
+          cat = c['id'] as String;
+        }
+      }
+    }
+    if (kind == 'transfer') {
+      final f = wallet(d['from']);
+      final t = wallet(d['to']);
+      if (f == null || t == null || f == t) return null;
+      return DraftTx(
+          kind: 'transfer',
+          amount: amount,
+          date: date,
+          note: d['note'] is String ? d['note'] as String : 'Transfer',
+          from: f,
+          to: t);
+    }
+    return DraftTx(
+        kind: kind as String,
+        amount: amount,
+        categoryId: cat,
+        date: date,
+        note: d['note'] is String ? d['note'] as String : '',
+        wallet: wallet(d['wallet_code']));
+  }
+
+  Future<void> confirm(DraftTx d) async {
+    if (d.state.value != 'pending') return;
+    d.state.value = 'saving';
+    try {
+      if (d.action == 'delete') {
+        await core.engine.voidTx(d.targetTxId!, reason: d.reason);
+        d.state.value = 'saved';
+        await core.refresh(roll: false);
+        await _say(
+            '✅ Transaksi dibatalkan dan dana dikembalikan ke dompet asal.');
+        return;
+      }
+      final now = DateTime.now();
+      final at = dOnly(d.date) == dOnly(now)
+          ? now
+          : DateTime(d.date.year, d.date.month, d.date.day, 12);
+      PostResult res;
+      if (d.action == 'edit') {
+        if (d.kind == 'expense') {
+          res = await core.engine.editExpense(
+              d.targetTxId!,
+              ExpenseDraft(
+                  amount: d.amount,
+                  categoryId: d.categoryId,
+                  note: d.note,
+                  mode: d.wallet != null ? 'single' : 'auto',
+                  walletCode: d.wallet,
+                  occurredAt: at,
+                  source: 'ai',
+                  idempotencyKey: d.idem));
+        } else if (d.kind == 'income') {
+          res = await core.engine.editIncome(d.targetTxId!,
+              wallet: d.wallet ?? 'main',
+              amount: d.amount,
+              categoryId: d.categoryId,
+              note: d.note,
+              at: at,
+              idem: d.idem);
+        } else {
+          res = await core.engine.editTransfer(d.targetTxId!,
+              from: d.from!,
+              to: d.to!,
+              amount: d.amount,
+              note: d.note,
+              at: at,
+              idem: d.idem,
+              source: 'ai');
+        }
+      } else if (d.kind == 'income') {
+        res = await core.engine.addIncome(
+            wallet: d.wallet ?? 'main',
+            amount: d.amount,
+            categoryId: 'ci_other',
+            note: d.note,
+            at: at,
+            source: 'ai',
+            idem: d.idem);
+      } else if (d.kind == 'transfer') {
+        res = await core.engine.transfer(
+            from: d.from!,
+            to: d.to!,
+            amount: d.amount,
+            note: d.note,
+            at: at,
+            idem: d.idem,
+            source: 'ai');
+      } else {
+        res = await core.engine.postExpense(ExpenseDraft(
+            amount: d.amount,
+            categoryId: d.categoryId,
+            note: d.note.isEmpty ? null : d.note,
+            mode: d.wallet != null ? 'single' : 'auto',
+            walletCode: d.wallet,
+            occurredAt: at,
+            source: 'ai',
+            idempotencyKey: d.idem));
+      }
+      if (!res.ok) {
+        d.state.value = 'pending';
+        await _say(
+            'Dana kurang ${Money.fmt(res.shortage)}. Tambah modal atau ubah nominal dulu.',
+            error: true);
+        return;
+      }
+      d.txId = res.txId;
+      d.state.value = 'saved';
+      await core.refresh(roll: false);
+      await _say(d.action == 'edit'
+          ? '✅ Pengeluaran diperbarui · Dana transaksi lama sudah dikoreksi.'
+          : '✅ Tercatat · Sisa jatah ${Money.fmt(core.allowance.value)}');
+    } catch (e) {
+      d.state.value = 'pending';
+      await _say('Gagal menyimpan: $e', error: true);
+    }
+  }
+
+  void cancel(DraftTx d) => d.state.value = 'cancelled';
+
+  void edit(DraftTx d) {
+    if (d.action != 'create') return;
+    if (d.kind != 'expense') {
+      AppToast.info('Ubah lewat tombol Transfer / Saldo di Beranda.');
+      return;
+    }
+    d.state.value = 'edited';
+    Get.toNamed('/expense', arguments: {
+      'amount': d.amount,
+      'categoryId': d.categoryId,
+      'note': d.note,
+      'source': d.wallet ?? 'auto',
+      'date': d.date,
+      'fromAi': true,
+    });
+  }
+}
+
+ChatController ensureChat() => Get.isRegistered<ChatController>()
+    ? Get.find<ChatController>()
+    : Get.put(ChatController(), permanent: true);
+
+class AiChatPage extends StatelessWidget {
+  const AiChatPage({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final a = Get.arguments;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Asisten Jatah')),
+      body: SafeArea(
+          child: ChatPanel(
+              initialPrompt: a is Map ? a['prompt'] as String? : null)),
+    );
+  }
+}
+
+class ChatPanel extends StatefulWidget {
+  const ChatPanel({
+    super.key,
+    this.initialPrompt,
+    this.compact = false,
+    this.onActivate,
+    this.collapsedChild,
+    this.header,
+  });
+  final String? initialPrompt;
+
+  /// Mode ringkas (Beranda): area atas menampilkan [collapsedChild], chat hanya input.
+  final bool compact;
+
+  /// Dipanggil saat pengguna mulai berinteraksi (fokus input / kirim).
+  final VoidCallback? onActivate;
+
+  /// Konten saat [compact] (mis. dashboard Beranda).
+  final Widget? collapsedChild;
+
+  /// Ditampilkan di atas daftar pesan saat mode chat (mis. strip saldo).
+  final Widget? header;
+  @override
+  State<ChatPanel> createState() => _ChatPanelState();
+}
+
+class _ChatPanelState extends State<ChatPanel> {
+  static const _dashKey = ValueKey('chat-panel-collapsed');
+  static const _roomKey = ValueKey('chat-panel-room');
+  final _scroll = ScrollController();
+  final _input = TextEditingController();
+  final _focus = FocusNode();
+  late final ChatController _chat;
+  Worker? _w;
+
+  @override
+  void initState() {
+    super.initState();
+    _chat = ensureChat();
+    _w = ever(_chat.messages, (_) => _toBottom());
+    _focus.addListener(() {
+      if (_focus.hasFocus) widget.onActivate?.call();
+      if (mounted) setState(() {});
+    });
+    if (widget.initialPrompt != null) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _chat.send(widget.initialPrompt!));
+    }
+  }
+
+  /// Saat transisi, daftar pesan lama & baru bisa sebentar menempel ke
+  /// controller yang sama; hanya gulir bila tepat satu yang terpasang.
+  bool get _canScroll => _scroll.positions.length == 1;
+
+  void _toBottom({bool animate = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_canScroll) return;
+      final max = _scroll.position.maxScrollExtent;
+      if (animate) {
+        _scroll.animateTo(max,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic);
+      } else {
+        _scroll.jumpTo(max);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _w?.dispose();
+    _scroll.dispose();
+    _input.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final t = _input.text;
+    if (t.trim().isEmpty) return;
+    _input.clear();
+    widget.onActivate?.call();
+    _chat.send(t);
+  }
+
+  @override
+  void didUpdateWidget(ChatPanel old) {
+    super.didUpdateWidget(old);
+    if (old.compact && !widget.compact) _toBottom(animate: false);
+  }
+
+  Widget _messages(AppColors c) => Obx(() => ListView.builder(
+        controller: _scroll,
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        itemCount: _chat.messages.length + (_chat.sending.value ? 1 : 0),
+        itemBuilder: (_, i) {
+          if (i >= _chat.messages.length) {
+            return _bubble(
+                c,
+                const SizedBox(
+                    width: 36, child: LinearProgressIndicator(minHeight: 3)),
+                false);
+          }
+          final m = _chat.messages[i];
+          final isUser = m.role == 'user';
+          return Column(
+              crossAxisAlignment:
+                  isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+              children: [
+                _bubble(
+                    c,
+                    Text(m.text,
+                        style: TextStyle(
+                            color: isUser
+                                ? (Theme.of(context).brightness ==
+                                        Brightness.dark
+                                    ? const Color(0xFF0B0F14)
+                                    : Colors.white)
+                                : (m.error ? c.warning : c.textPrimary))),
+                    isUser),
+                for (final d in m.drafts) DraftCard(d, _chat),
+                if (m.retryText != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: TextButton.icon(
+                        onPressed: _chat.sending.value
+                            ? null
+                            : () => _chat.retry(m.retryText!),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Coba lagi')),
+                  ),
+              ]);
+        },
+      ));
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final showCollapsed = widget.compact && widget.collapsedChild != null;
+    final body = showCollapsed
+        ? KeyedSubtree(key: _dashKey, child: widget.collapsedChild!)
+        : KeyedSubtree(
+            key: _roomKey,
+            child: Column(children: [
+              if (widget.header != null) widget.header!,
+              Expanded(child: _messages(c)),
+            ]),
+          );
+    return ColoredBox(
+      color: c.bg,
+      child: Column(children: [
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 340),
+            reverseDuration: const Duration(milliseconds: 220),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            layoutBuilder: (current, previous) => Stack(
+              fit: StackFit.expand,
+              children: [...previous, if (current != null) current],
+            ),
+            transitionBuilder: (child, anim) {
+              final room = child.key == _roomKey;
+              return FadeTransition(
+                opacity: anim,
+                child: SlideTransition(
+                  position: Tween(
+                          begin: Offset(0, room ? .08 : -.04), end: Offset.zero)
+                      .animate(anim),
+                  child: room
+                      ? ScaleTransition(
+                          scale: Tween(begin: .98, end: 1.0).animate(anim),
+                          alignment: Alignment.bottomCenter,
+                          child: child)
+                      : child,
+                ),
+              );
+            },
+            child: body,
+          ),
+        ),
+        // Composer selalu di posisi yang sama → teks & fokus keyboard tidak hilang.
+        _composer(c),
+      ]),
+    );
+  }
+
+  Widget _composer(AppColors c) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    const noBorder = InputBorder.none;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.fromLTRB(16, 4, 6, 6),
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+              color:
+                  _focus.hasFocus ? c.accent.withValues(alpha: .6) : c.border,
+              width: _focus.hasFocus ? 1.4 : 1),
+          boxShadow: [
+            BoxShadow(
+                color: Colors.black.withValues(alpha: dark ? .25 : .06),
+                blurRadius: 16,
+                offset: const Offset(0, 4)),
+          ],
+        ),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(
+            controller: _input,
+            focusNode: _focus,
+            maxLength: 500,
+            minLines: 1,
+            maxLines: 5,
+            textCapitalization: TextCapitalization.sentences,
+            textInputAction: TextInputAction.send,
+            onSubmitted: (_) => _submit(),
+            style: TextStyle(color: c.textPrimary, fontSize: 15, height: 1.35),
+            decoration: InputDecoration(
+              hintText: 'Tanya atau catat… (mis. makan 15k)',
+              hintStyle: TextStyle(color: c.textMuted, fontSize: 15),
+              counterText: '',
+              filled: false,
+              isDense: true,
+              contentPadding: const EdgeInsets.symmetric(vertical: 10),
+              border: noBorder,
+              enabledBorder: noBorder,
+              focusedBorder: noBorder,
+              disabledBorder: noBorder,
+            ),
+          ),
+          Row(children: [
+            Flexible(child: ModelChip(chat: _chat)),
+            const Spacer(),
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _input,
+              builder: (_, v, __) => Obx(() {
+                final active = _chat.sending.value;
+                final canSend = v.text.trim().isNotEmpty;
+                final enabled = active || canSend;
+                return AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: enabled ? c.accent : c.surfaceAlt,
+                  ),
+                  child: IconButton(
+                    padding: EdgeInsets.zero,
+                    iconSize: 20,
+                    tooltip: active ? 'Hentikan respons' : 'Kirim',
+                    onPressed: active ? _chat.stop : (canSend ? _submit : null),
+                    icon: Icon(
+                        active
+                            ? Icons.stop_rounded
+                            : Icons.arrow_upward_rounded,
+                        color: enabled
+                            ? (dark ? const Color(0xFF0B0F14) : Colors.white)
+                            : c.textMuted),
+                  ),
+                );
+              }),
+            ),
+          ]),
+        ]),
+      ),
+    );
+  }
+
+  Widget _bubble(AppColors c, Widget child, bool user) => Align(
+        alignment: user ? Alignment.centerRight : Alignment.centerLeft,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          constraints:
+              BoxConstraints(maxWidth: MediaQuery.of(context).size.width * .8),
+          decoration: BoxDecoration(
+              color: user ? c.accent : c.surface,
+              border: user ? null : Border.all(color: c.border),
+              borderRadius: BorderRadius.circular(16)),
+          child: child,
+        ),
+      );
+}
+
+/// Ubah id model jadi label rapi: gemini-3-flash-preview → Gemini 3 Flash Preview.
+String prettyModel(String id) => id
+    .split('-')
+    .where((p) => p.isNotEmpty)
+    .map((p) => p[0].toUpperCase() + p.substring(1))
+    .join(' ');
+
+class ModelChip extends StatelessWidget {
+  const ModelChip({super.key, required this.chat});
+  final ChatController chat;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return Obx(() => Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(20),
+            onTap: chat.sending.value ? null : () => showModelSheet(chat),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: c.surfaceAlt,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.auto_awesome, size: 14, color: c.accent),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(prettyModel(chat.aiModel.value),
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textSecondary)),
+                ),
+                Icon(Icons.keyboard_arrow_down_rounded,
+                    size: 18, color: c.textMuted),
+              ]),
+            ),
+          ),
+        ));
+  }
+}
+
+Future<void> showModelSheet(ChatController chat) {
+  chat.loadModels();
+  return Get.bottomSheet(
+    Builder(builder: (context) {
+      final c = AppColors.of(context);
+      return Container(
+        constraints:
+            BoxConstraints(maxHeight: MediaQuery.of(context).size.height * .6),
+        decoration: BoxDecoration(
+          color: c.bg,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const SizedBox(height: 10),
+            Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                    color: c.border, borderRadius: BorderRadius.circular(2))),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 8, 4),
+              child: Row(children: [
+                Expanded(
+                  child: Text('Pilih model AI',
+                      style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary)),
+                ),
+                Obx(() => IconButton(
+                      tooltip: 'Muat ulang',
+                      onPressed: chat.modelsLoading.value
+                          ? null
+                          : () => chat.loadModels(force: true),
+                      icon: const Icon(Icons.refresh_rounded),
+                    )),
+              ]),
+            ),
+            Flexible(
+              child: Obx(() {
+                if (chat.modelsLoading.value && chat.models.isEmpty) {
+                  return const Padding(
+                    padding: EdgeInsets.all(32),
+                    child: Center(child: CircularProgressIndicator()),
+                  );
+                }
+                final err = chat.modelsError.value;
+                if (chat.models.isEmpty) {
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                    child: Text(err ?? 'Belum ada model.',
+                        style: TextStyle(color: c.textMuted)),
+                  );
+                }
+                final selected = chat.aiModel.value;
+                return ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.only(bottom: 12),
+                  children: [
+                    for (final m in chat.models)
+                      ListTile(
+                        leading: Icon(Icons.auto_awesome,
+                            color: m == selected ? c.accent : c.textMuted),
+                        title: Text(prettyModel(m),
+                            style: TextStyle(
+                                fontWeight: m == selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500)),
+                        subtitle: Text(m,
+                            style: TextStyle(fontSize: 12, color: c.textMuted)),
+                        trailing: m == selected
+                            ? Icon(Icons.check_circle_rounded, color: c.accent)
+                            : null,
+                        onTap: () async {
+                          await chat.setModel(m);
+                          Get.back();
+                        },
+                      ),
+                  ],
+                );
+              }),
+            ),
+          ]),
+        ),
+      );
+    }),
+    isScrollControlled: true,
+  );
+}
+
+class DraftCard extends StatelessWidget {
+  const DraftCard(this.d, this.chat, {super.key});
+  final DraftTx d;
+  final ChatController chat;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final core = chat.core;
+    final cat = core.categoryById(d.categoryId);
+    return Obx(() {
+      core.tick.value;
+      final st = d.state.value;
+      Map<String, int> parts = {};
+      if (d.action == 'create' &&
+          d.kind == 'expense' &&
+          core.plan.value != null) {
+        final single = d.wallet != null;
+        final r = allocate(
+            amount: d.amount,
+            single: single,
+            targetWallet: d.wallet,
+            balances: {
+              'allowance': core.allowance.value,
+              'savings': core.savings.value,
+              'main': core.main.value
+            },
+            order: core.plan.value!.overflowOrder,
+            allowMainOverdraft: core.plan.value!.allowMainOverdraft);
+        parts = r.isShortage
+            ? {}
+            : {for (final l in r.legs) l.walletCode: l.amount};
+      }
+      return Container(
+        margin: const EdgeInsets.only(bottom: 8, top: 2),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+            color: c.surface,
+            border: Border.all(color: st == 'saved' ? c.success : c.border),
+            borderRadius: BorderRadius.circular(16)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Text(
+                d.action == 'delete'
+                    ? 'Batalkan transaksi'
+                    : (d.action == 'edit'
+                        ? 'Ubah pengeluaran'
+                        : (d.kind == 'expense'
+                            ? 'Pengeluaran'
+                            : (d.kind == 'income' ? 'Pemasukan' : 'Transfer'))),
+                style: TextStyle(fontSize: 12, color: c.textSecondary)),
+            const Spacer(),
+            const TagBadge('dari AI/draft'),
+          ]),
+          MoneyText(d.amount,
+              style:
+                  const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
+          if (d.kind == 'transfer' && d.action != 'delete')
+            Text(
+                '${WalletMeta.of(d.from!).name} → ${WalletMeta.of(d.to!).name}',
+                style: TextStyle(color: c.textSecondary, fontSize: 13))
+          else if (cat != null)
+            Text('${cat['name']} · ${fmtDate(d.date)}',
+                style: TextStyle(color: c.textSecondary, fontSize: 13))
+          else
+            Text(fmtDate(d.date),
+                style: TextStyle(color: c.textSecondary, fontSize: 13)),
+          if (d.note.isNotEmpty)
+            Text(d.note, style: TextStyle(color: c.textMuted, fontSize: 13)),
+          if (d.action == 'edit')
+            Text('Dana lama akan dikoreksi ke dompet asal.',
+                style: TextStyle(color: c.textMuted, fontSize: 13)),
+          if (parts.isNotEmpty) AllocationBreakdown(parts),
+          const SizedBox(height: 8),
+          if (st == 'pending' || st == 'saving')
+            Row(children: [
+              Expanded(
+                  flex: 2,
+                  child: ElevatedButton(
+                      onPressed: st == 'saving' ? null : () => chat.confirm(d),
+                      style: ElevatedButton.styleFrom(
+                          minimumSize: const Size.fromHeight(40)),
+                      child: Text(st == 'saving'
+                          ? 'Menyimpan…'
+                          : (d.action == 'delete'
+                              ? 'Hapus & kembalikan'
+                              : (d.action == 'edit'
+                                  ? 'Simpan perubahan'
+                                  : 'Konfirmasi'))))),
+              if (d.action == 'create') const SizedBox(width: 8),
+              if (d.action == 'create')
+                Expanded(
+                    child: OutlinedButton(
+                        onPressed: () => chat.edit(d),
+                        style: OutlinedButton.styleFrom(
+                            minimumSize: const Size.fromHeight(40)),
+                        child: const Text('Ubah'))),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: OutlinedButton(
+                      onPressed: () => chat.cancel(d),
+                      style: OutlinedButton.styleFrom(
+                          minimumSize: const Size.fromHeight(40)),
+                      child: const Text('Batal'))),
+            ])
+          else
+            Text(
+                st == 'saved'
+                    ? '✅ Tersimpan'
+                    : (st == 'edited' ? 'Dilanjutkan di form' : 'Dibatalkan'),
+                style: TextStyle(
+                    color: st == 'saved' ? c.success : c.textMuted,
+                    fontWeight: FontWeight.w600)),
+        ]),
+      );
+    });
+  }
+}

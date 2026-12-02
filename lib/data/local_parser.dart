@@ -1,0 +1,298 @@
+import 'package:jatah/core/utils/date_util.dart';
+
+class ParsedDraft {
+  ParsedDraft({
+    required this.kind,
+    required this.amount,
+    this.categoryId,
+    this.wallet,
+    this.from,
+    this.to,
+    required this.date,
+    this.note = '',
+    this.confidence = 0.9,
+  });
+  final String kind; // expense | income | transfer
+  final int amount;
+  final String? categoryId;
+  final String? wallet; // sumber single (expense) / tujuan (income)
+  final String? from;
+  final String? to;
+  final DateTime date;
+  final String note;
+  final double confidence;
+}
+
+/// Parser offline (§13.5): regex + keyword map, tanpa API.
+class LocalParser {
+  static final _amtRe = RegExp(
+      r'(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)\s*(k|rb|ribu|jt|juta)?(?![a-z0-9])',
+      caseSensitive: false);
+  static const _spokenNumberWord =
+      r'(?:nol|se|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas|belas|puluh|ratus|seratus|ribu|seribu|juta|sejuta)';
+  static final _spokenAmtRe = RegExp(
+      '\\b((?:$_spokenNumberWord\\s+)*(?:ribu|seribu|juta|sejuta))\\b',
+      caseSensitive: false);
+  static const _spokenDigit = {
+    'nol': 0,
+    'se': 1,
+    'satu': 1,
+    'dua': 2,
+    'tiga': 3,
+    'empat': 4,
+    'lima': 5,
+    'enam': 6,
+    'tujuh': 7,
+    'delapan': 8,
+    'sembilan': 9,
+    'sepuluh': 10,
+    'sebelas': 11,
+    'seratus': 100,
+  };
+
+  static int? _toInt(RegExpMatch m) {
+    var n = m.group(1)!;
+    final suf = (m.group(2) ?? '').toLowerCase();
+    if (suf.isEmpty)
+      return int.tryParse(n.replaceAll('.', '').replaceAll(',', ''));
+    final v = double.tryParse(n.replaceAll(',', '.'));
+    if (v == null) return null;
+    final mult = (suf == 'k' || suf == 'rb' || suf == 'ribu') ? 1000 : 1000000;
+    return (v * mult).round();
+  }
+
+  /// "15k", "15.000", or "dua puluh ribu" → 15000/20000. Null if unrecognized.
+  static int? parseAmount(String s) {
+    final text = s.toLowerCase();
+    final numeric = _amtRe.firstMatch(text);
+    if (numeric != null) return _toInt(numeric);
+    final spoken = _spokenAmtRe.firstMatch(text);
+    return spoken == null ? null : _spokenToInt(spoken.group(1)!);
+  }
+
+  static int? _spokenToInt(String phrase) {
+    var total = 0;
+    var current = 0;
+    for (final word in phrase.split(RegExp(r'\s+'))) {
+      final digit = _spokenDigit[word];
+      if (digit != null) {
+        current += digit;
+      } else if (word == 'belas') {
+        current = (current == 0 ? 1 : current) + 10;
+      } else if (word == 'puluh') {
+        current = (current == 0 ? 1 : current) * 10;
+      } else if (word == 'ratus') {
+        current = (current == 0 ? 1 : current) * 100;
+      } else if (word == 'seribu' || word == 'ribu') {
+        total += (current == 0 ? 1 : current) * 1000;
+        current = 0;
+      } else if (word == 'sejuta' || word == 'juta') {
+        total += (current == 0 ? 1 : current) * 1000000;
+        current = 0;
+      } else {
+        return null;
+      }
+    }
+    final amount = total + current;
+    return amount > 0 ? amount : null;
+  }
+
+  static const _walletAlias = {
+    'utama': 'main',
+    'modal': 'main',
+    'tabungan': 'savings',
+    'jatah': 'allowance',
+    'jatah harian': 'allowance',
+  };
+  static const _transferWallet =
+      r'(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)';
+
+  static String? _transferWalletCode(String? value) {
+    final name =
+        (value ?? '').replaceFirst(RegExp(r'^(rekening|dompet)\s+'), '').trim();
+    return _walletAlias[name];
+  }
+
+  static String? explicitWallet(String text) {
+    final pattern = RegExp(
+        r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b');
+    String? wallet;
+    for (final match in pattern.allMatches(text.toLowerCase())) {
+      wallet = _transferWalletCode(match.group(1));
+    }
+    return wallet;
+  }
+
+  static String resolveExpenseWallet(String text, Object? aiChoice) {
+    final explicit = explicitWallet(text);
+    if (explicit != null) return explicit;
+    if (aiChoice is String &&
+        const {'auto', 'allowance', 'savings', 'main'}.contains(aiChoice)) {
+      return aiChoice;
+    }
+    return 'auto';
+  }
+
+  static bool _hasUnresolvedWalletIntent(String text) {
+    if (explicitWallet(text) != null) return false;
+    return RegExp(
+            r'\b(?:dari|pakai|gunakan|ke)\s+(?:(?:rekening|dompet)\s+)?[a-z]+')
+        .hasMatch(text.toLowerCase());
+  }
+
+  static const _keywords = <String, String>{
+    'makan': 'c_food',
+    'nasi': 'c_food',
+    'warteg': 'c_food',
+    'ayam': 'c_food',
+    'mie': 'c_food',
+    'bakso': 'c_food',
+    'bensin': 'c_transport',
+    'gojek': 'c_transport',
+    'grab': 'c_transport',
+    'ojek': 'c_transport',
+    'parkir': 'c_transport',
+    'bus': 'c_transport',
+    'angkot': 'c_transport',
+    'kopi': 'c_coffee',
+    'coffee': 'c_coffee',
+    'jajan': 'c_coffee',
+    'snack': 'c_coffee',
+    'boba': 'c_coffee',
+    'pulsa': 'c_phone',
+    'kuota': 'c_phone',
+    'internet': 'c_phone',
+    'wifi': 'c_phone',
+    'obat': 'c_health',
+    'dokter': 'c_health',
+    'apotek': 'c_health',
+    'kos': 'c_home',
+    'kontrakan': 'c_home',
+    'listrik': 'c_home',
+    'air': 'c_home',
+    'laundry': 'c_home',
+    'sabun': 'c_grocery',
+    'shampo': 'c_grocery',
+    'indomaret': 'c_grocery',
+    'alfamart': 'c_grocery',
+    'grocery': 'c_grocery',
+    'buku': 'c_edu',
+    'kursus': 'c_edu',
+    'spp': 'c_edu',
+    'fotokopi': 'c_edu',
+    'nonton': 'c_fun',
+    'game': 'c_fun',
+    'bioskop': 'c_fun',
+    'netflix': 'c_fun',
+    'spotify': 'c_fun',
+    'sedekah': 'c_social',
+    'donasi': 'c_social',
+    'kado': 'c_social',
+    'nikahan': 'c_social',
+    'cicilan': 'c_loan',
+    'angsuran': 'c_loan',
+    'paylater': 'c_loan',
+  };
+
+  static String categoryFor(String text) {
+    for (final w in text.toLowerCase().split(RegExp(r'[^a-z]+'))) {
+      final c = _keywords[w];
+      if (c != null) return c;
+    }
+    return 'c_other';
+  }
+
+  static ParsedDraft? parse(String input, DateTime today) {
+    var t = input.toLowerCase().trim();
+    if (t.isEmpty) return null;
+    var date = dOnly(today);
+
+    final tgl = RegExp(r'\btgl\s?(\d{1,2})\b').firstMatch(t);
+    if (tgl != null) {
+      final n = int.parse(tgl.group(1)!);
+      var d = DateTime(today.year, today.month, n);
+      if (d.month != today.month || d.isAfter(today))
+        d = DateTime(today.year, today.month - 1, n);
+      date = d;
+      t = t.replaceFirst(tgl.group(0)!, ' ');
+    }
+    final kmrn = RegExp(r'\b(kemarin|kmrn)\b').firstMatch(t);
+    if (kmrn != null) {
+      date = addDays(dOnly(today), -1);
+      t = t.replaceFirst(kmrn.group(0)!, ' ');
+    }
+
+    // Transfer intent must be checked before the general amount/expense parser.
+    final isTransfer = RegExp(r'\b(transfer|trasfer|pindah)\b').hasMatch(t);
+    final tr = RegExp('\\b(?:transfer|trasfer|pindah)\\b\\s+(?:uang\\s+)?'
+            '(?:.+?\\s+)?dari\\s+$_transferWallet\\s+ke\\s+$_transferWallet\\b')
+        .firstMatch(t);
+    if (tr != null) {
+      final a = parseAmount(t);
+      final from = _transferWalletCode(tr.group(1));
+      final to = _transferWalletCode(tr.group(2));
+      if (a != null && a > 0 && from != null && to != null && from != to) {
+        return ParsedDraft(
+            kind: 'transfer',
+            amount: a,
+            from: from,
+            to: to,
+            date: date,
+            note: 'Transfer',
+            confidence: 0.95);
+      }
+      return null;
+    }
+    if (isTransfer) return null;
+
+    // income: "+500k ke utama"
+    final inc = RegExp(
+            r'^\+\s*(.+?)(?:\s+ke\s+(utama|modal|tabungan|jatah))?(?:\s+(.*))?$')
+        .firstMatch(t);
+    if (inc != null) {
+      final a = parseAmount(inc.group(1)!);
+      if (a != null && a > 0) {
+        final note = (inc.group(3) ?? 'Pemasukan').trim();
+        return ParsedDraft(
+            kind: 'income',
+            amount: a,
+            wallet: _walletAlias[inc.group(2) ?? 'utama'],
+            date: date,
+            note: note.isEmpty ? 'Pemasukan' : note,
+            confidence: 0.9);
+      }
+    }
+
+    // expense
+    String? wallet;
+    final dari = RegExp(
+            r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b')
+        .firstMatch(t);
+    if (dari != null) {
+      wallet = _transferWalletCode(dari.group(1));
+      t = t.replaceFirst(dari.group(0)!, ' ');
+    }
+    if (_hasUnresolvedWalletIntent(t)) return null;
+    final numeric = _amtRe.firstMatch(t);
+    final spoken = numeric == null ? _spokenAmtRe.firstMatch(t) : null;
+    final m = numeric ?? spoken;
+    if (m == null) return null;
+    final a =
+        numeric != null ? _toInt(numeric) : _spokenToInt(spoken!.group(1)!);
+    if (a == null || a <= 0) return null;
+    var note = '${t.substring(0, m.start)} ${t.substring(m.end)}'
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final cat = categoryFor(note);
+    final conf = (cat != 'c_other' || note.isNotEmpty) ? 0.9 : 0.6;
+    if (note.isEmpty) note = 'Pengeluaran';
+    return ParsedDraft(
+        kind: 'expense',
+        amount: a,
+        categoryId: cat,
+        wallet: wallet,
+        date: date,
+        note: note,
+        confidence: conf);
+  }
+}
