@@ -16,6 +16,7 @@ class AppRoutes {
   static const walletDetail = '/wallets/detail';
   static const stats = '/stats';
   static const plan = '/settings/plan';
+  static const planEdit = '/settings/plan/edit';
   static const ai = '/ai';
 }
 
@@ -77,6 +78,12 @@ class JatahApp extends StatelessWidget {
             page: () => const PlanPage(),
             binding:
                 BindingsBuilder(() => Get.lazyPut(() => PlanController()))),
+        GetPage(
+            name: AppRoutes.planEdit,
+            page: () => const PocketEditPage(),
+            binding: BindingsBuilder(() => Get.lazyPut(() =>
+                PocketEditController(
+                    (Get.arguments as Map?)?['code'] as String?)))),
         GetPage(name: AppRoutes.ai, page: () => const AiChatPage()),
       ],
     );

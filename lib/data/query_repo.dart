@@ -139,10 +139,11 @@ class QueryRepo {
     m['entries'] = await db.query('wallet_entries',
         where: 'tx_id=?', whereArgs: [id], orderBy: 'seq');
     if (m['period_id'] != null) {
-      final p = await db.query('periods',
-          columns: ['key', 'local_start_date', 'local_end_date'],
-          where: 'id=?',
-          whereArgs: [m['period_id']]);
+      // wallet_code = jatah yang dibebani transaksi ini.
+      final p = await db.rawQuery(
+          'SELECT p.key, p.local_start_date, p.local_end_date, b.wallet_code '
+          'FROM periods p JOIN budget_plans b ON b.id = p.plan_id WHERE p.id=?',
+          [m['period_id']]);
       m['period'] = p.isEmpty ? null : p.first;
     }
     return m;

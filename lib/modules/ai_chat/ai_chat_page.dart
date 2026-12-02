@@ -17,6 +17,7 @@ class DraftTx {
       this.wallet,
       this.from,
       this.to,
+      this.pocket,
       this.action = 'create',
       this.targetTxId,
       this.reason});
@@ -26,6 +27,9 @@ class DraftTx {
   final DateTime date;
   final String note;
   final String? wallet;
+
+  /// Jatah yang dibebani (pengeluaran). Null → ikut kategori.
+  String? pocket;
   final String? from;
   final String? to;
   String action; // create | edit | delete
@@ -133,6 +137,41 @@ class ChatController extends GetxController {
 
   DateTime get _today =>
       effectiveDate(DateTime.now(), core.plan.value?.boundaryHour ?? 0);
+
+  /// Jatah & sumber dana untuk draft pengeluaran.
+  ///  - pocket: d.pocket → jatah yang disebut lewat wallet → default kategori → pertama
+  ///  - single: dompet tunggal bila disebut ('main'/'savings'/jatah), null = auto
+  /// "dari jatah" (generik) saat >1 jatah berarti jatah kategori saja.
+  ({String pocket, String? single}) expenseTarget(DraftTx d) {
+    final first = core.pockets.isEmpty ? 'allowance' : core.pockets.first.code;
+    final cat = core.categoryById(d.categoryId);
+    final byCategory = core.pocketOf(cat?['default_wallet'] as String?)?.code;
+    var pocket = core.pocketOf(d.pocket)?.code ?? byCategory ?? first;
+    String? single;
+    final w = d.wallet;
+    if (w == 'main' || w == 'savings') {
+      single = w;
+    } else if (isPocket(w)) {
+      final generic = w == 'allowance' && core.pockets.length > 1;
+      if (!generic && core.pocketOf(w) != null) pocket = w!;
+      single = pocket;
+    }
+    return (pocket: pocket, single: single);
+  }
+
+  /// Nama jatah → kode (cocok persis, lalu mengandung). Null bila tak ada.
+  String? _pocketByName(Object? name) {
+    if (name is! String || name.trim().isEmpty) return null;
+    final n = name.toLowerCase().replaceFirst('jatah ', '').trim();
+    for (final p in core.pockets) {
+      if (p.name.toLowerCase() == n || p.code == n) return p.code;
+    }
+    for (final p in core.pockets) {
+      final pn = p.name.toLowerCase();
+      if (pn.contains(n) || n.contains(pn)) return p.code;
+    }
+    return null;
+  }
 
   Future<void> _say(String text,
       {List<DraftTx> drafts = const [],
@@ -281,25 +320,34 @@ class ChatController extends GetxController {
         t.contains('bertahan') ||
         t.contains('berapa hari') ||
         t.contains('modal')) {
-      final plan = core.plan.value;
-      if (plan == null || plan.amount == 0) {
-        return 'Belum ada pengaturan jatah.';
+      final plans = [for (final p in core.pockets) p.plan];
+      if (plans.isEmpty) return 'Belum ada pengaturan jatah.';
+      if (plans.length == 1) {
+        final plan = plans.first;
+        final r = RunwayCalc.compute(plan, _today, core.main.value);
+        return 'Utama ${Money.fmt(core.main.value)} cukup mengisi ${r.fullPeriods} periode lagi '
+            '(${Money.fmt(plan.amount)}/periode), jadi jatah aman s/d ${fmtDate(r.fundedUntil)} '
+            '(${r.days} hari termasuk hari ini). Tabungan tidak dihitung.';
       }
-      final r = RunwayCalc.compute(plan, _today, core.main.value);
-      return 'Utama ${Money.fmt(core.main.value)} cukup mengisi ${r.fullPeriods} periode lagi '
-          '(${Money.fmt(plan.amount)}/periode), jadi jatah aman s/d ${fmtDate(r.fundedUntil)} '
-          '(${r.days} hari termasuk hari ini). Tabungan tidak dihitung.';
+      final r = RunwayCalc.computeAll(plans, _today, core.main.value);
+      return r.capped
+          ? 'Utama ${Money.fmt(core.main.value)} cukup mengisi ${plans.length} jatah lebih dari 10 tahun.'
+          : 'Utama ${Money.fmt(core.main.value)} cukup mengisi ${plans.length} jatah sesuai jadwalnya '
+              's/d ${fmtDate(r.fundedUntil)} (${r.days} hari termasuk hari ini). Tabungan tidak dihitung.';
     }
+    final pocketLine = core.pockets
+        .map((p) => '${p.name} ${Money.fmt(p.balance)}')
+        .join(' · ');
     if (t.contains('saldo') ||
         t.contains('tabungan') ||
         t.contains('utama') ||
         t.contains('total')) {
-      return 'Utama ${Money.fmt(core.main.value)} · Jatah ${Money.fmt(core.allowance.value)} · Tabungan ${Money.fmt(core.savings.value)}. Total ${Money.fmt(core.total)}.';
+      return 'Utama ${Money.fmt(core.main.value)} · $pocketLine · Tabungan ${Money.fmt(core.savings.value)}. Total ${Money.fmt(core.total)}.';
     }
     if (t.contains('jatah') || t.contains('sisa')) {
-      final p = core.period.value;
-      final budget = (p?.budgetAmount ?? 0) + (p?.topupAmount ?? 0);
-      return 'Sisa jatahmu ${Money.fmt(core.allowance.value)} dari ${Money.fmt(budget)}.';
+      if (core.pockets.length > 1) return 'Sisa jatah: $pocketLine.';
+      final pk = core.pockets.isEmpty ? null : core.pockets.first;
+      return 'Sisa jatahmu ${Money.fmt(core.allowance.value)} dari ${Money.fmt(pk?.budget ?? 0)}.';
     }
     return 'Aku bisa mencatat ("makan 15k", "+500k ke utama", "transfer 50rb dari utama ke tabungan") dan menjawab "sisa jatah?", "pengeluaran minggu ini". Untuk cari/edit/hapus riwayat dengan AI, aktifkan AI lewat API key di Pengaturan.';
   }
@@ -309,13 +357,12 @@ class ChatController extends GetxController {
   /// terjawab tanpa tool round-trip.
   Future<String> _snapshot() async {
     final b = await core.engine.balances();
-    final plan = await core.engine.activePlan();
-    final period = plan == null ? null : await core.engine.openPeriod(plan.id);
-    final today = effectiveDate(DateTime.now(), plan?.boundaryHour ?? 0);
+    final plans = await core.engine.activePlans();
+    final boundary = plans.isEmpty ? 0 : plans.first.boundaryHour;
+    final today = effectiveDate(DateTime.now(), boundary);
     final t = ymd(today);
-    final main = b['main'] ?? 0,
-        jatah = b['allowance'] ?? 0,
-        tab = b['savings'] ?? 0;
+    final main = b['main'] ?? 0, tab = b['savings'] ?? 0;
+    final jatah = plans.fold<int>(0, (a, p) => a + (b[p.walletCode] ?? 0));
     final spentToday = await core.repo.expenseTotal(t, t);
     final spent7 = await core.repo.expenseTotal(ymd(addDays(today, -6)), t);
     final spentMonth = await core.repo
@@ -323,34 +370,56 @@ class ChatController extends GetxController {
     final avg7 = (spent7 / 7).round();
     final lines = <String>[
       'DATA KEUANGAN (Rupiah, akurat, hari ini $t ${fmtDate(today).split(',').first})',
-      'Saldo: Utama $main | Jatah $jatah | Tabungan $tab | Total ${main + jatah + tab}',
+      'Saldo: Utama $main | Tabungan $tab | Jatah total $jatah | Total ${main + jatah + tab}',
       'Keluar: hari ini $spentToday | 7 hari $spent7 (rata2 $avg7/hari) | bulan ini $spentMonth',
     ];
-    if (plan == null || plan.amount <= 0) {
-      lines.add('Plan jatah: belum diatur.');
-    } else {
-      final perDay = plan.amount / plan.approxDays;
-      lines.add(
-          'Plan: ${plan.label} ${plan.amount}/periode (${plan.approxDays} hari). '
-          'Setara ${perDay.round()}/hari, ${(perDay * 7).round()}/minggu, ${(perDay * 30).round()}/bulan. '
-          'Tiap awal periode Jatah diisi dari Utama.');
-      if (period != null) {
-        final last = addDays(period.endDate, -1);
+    if (plans.isEmpty) {
+      lines.add('Jatah: belum diatur.');
+      return lines.join('\n');
+    }
+    // Satu baris per jatah: nama [kode], jadwal, periode berjalan, sisa.
+    lines.add('Jatah (${plans.length}), masing-masing dompet terpisah & diisi '
+        'dari Utama tiap awal periodenya:');
+    var perDayAll = 0.0;
+    for (final p in plans) {
+      final bal = b[p.walletCode] ?? 0;
+      final perDay = p.amount / p.approxDays;
+      perDayAll += perDay;
+      final per = await core.engine.openPeriod(p.id);
+      var line =
+          '- ${p.displayName} [${p.walletCode}] ${p.label.replaceFirst('Jatah ', '')} '
+          '${p.amount}/periode (≈${perDay.round()}/hari)';
+      if (per != null) {
+        final last = addDays(per.endDate, -1);
         final daysLeft = diffDays(last, today) + 1;
-        final budget = period.budgetAmount + period.topupAmount;
-        lines.add('Periode berjalan: ${ymd(period.startDate)} s/d ${ymd(last)} '
-            '(sisa $daysLeft hari), budget $budget, terpakai ${period.spentTotal}, '
-            'sisa Jatah $jatah${daysLeft > 1 ? ' (≈${(jatah / daysLeft).round()}/hari)' : ''}.');
+        line +=
+            '. Periode ${ymd(per.startDate)} s/d ${ymd(last)} (sisa $daysLeft hari): '
+            'budget ${per.budgetAmount + per.topupAmount}, terpakai ${per.spentTotal}, '
+            'sisa $bal${daysLeft > 1 ? ' (≈${(bal / daysLeft).round()}/hari)' : ''}';
       }
-      final r = RunwayCalc.compute(plan, today, main);
+      lines.add('$line.');
+    }
+    if (plans.length > 1) {
+      lines.add('Setara semua jatah: ${perDayAll.round()}/hari, '
+          '${(perDayAll * 7).round()}/minggu, ${(perDayAll * 30).round()}/bulan.');
+      final first = plans.first.displayName;
+      final mapped = [
+        for (final cat in core.categoriesFor('expense'))
+          if (core.pocketOf(cat['default_wallet'] as String?) != null)
+            '${cat['name']}→${core.pocketOf(cat['default_wallet'] as String?)!.name}'
+      ];
       lines.add(
-          'Estimasi Utama (pakai plan): cukup ${r.fullPeriods} periode lagi, '
-          'jatah terdanai s/d ${ymd(r.fundedUntil)} = ${r.days} hari termasuk hari ini, '
-          'sisa Utama ${r.remainder}. Tabungan tidak dihitung.');
-      if (avg7 > 0) {
-        lines.add('Estimasi pakai rata2 7 hari: (Utama+Jatah)/$avg7 = '
-            '${((main + jatah) / avg7).toStringAsFixed(1)} hari.');
-      }
+          'Kategori→jatah: ${mapped.isEmpty ? '' : '${mapped.join(', ')}; '}lainnya→$first.');
+    }
+    final r = RunwayCalc.computeAll(plans, today, main);
+    lines.add(r.capped
+        ? 'Estimasi Utama: cukup mengisi semua jatah > 10 tahun.'
+        : 'Estimasi Utama (mengisi semua jatah sesuai jadwal): terdanai s/d '
+            '${ymd(r.fundedUntil)} = ${r.days} hari termasuk hari ini, '
+            '${r.refills}× pengisian, sisa Utama ${r.remainder}. Tabungan tidak dihitung.');
+    if (avg7 > 0) {
+      lines.add('Estimasi pakai rata2 7 hari: (Utama+Jatah)/$avg7 = '
+          '${((main + jatah) / avg7).toStringAsFixed(1)} hari.');
     }
     return lines.join('\n');
   }
@@ -408,7 +477,13 @@ class ChatController extends GetxController {
       if (writes)
         'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
       if (enabledTools.contains('create_expense'))
-        'Pengeluaran: wallet_code auto (Jatah→Tabungan→Utama) kecuali dompet disebut. Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
+        'Pengeluaran: wallet_code auto (jatah→Tabungan→Utama) kecuali dompet disebut. '
+            '${core.pockets.length > 1 ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
+            'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
+      if (core.pockets.length > 1 &&
+          enabledTools
+              .any((t) => t == 'transfer_money' || t == 'create_income'))
+        'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
       await _snapshot(),
     ].join('\n');
     final allMessages = messages.toList();
@@ -516,10 +591,15 @@ class ChatController extends GetxController {
       });
       if (d == null)
         return {'ok': false, 'message': 'Data transaksi tidak valid.'};
+      // Jatah: disebut user di teks > pilihan AI > ikut kategori.
+      d.pocket =
+          LocalParser.explicitPocket(userText) ?? _pocketByName(args['jatah']);
       pending.add(d);
       return {
         'ok': true,
-        'message': 'Draft siap menunggu konfirmasi pengguna.'
+        'message': 'Draft siap menunggu konfirmasi pengguna.',
+        if (core.pockets.length > 1)
+          'jatah': core.pocketOf(expenseTarget(d).pocket)?.name,
       };
     }
 
@@ -687,10 +767,13 @@ class ChatController extends GetxController {
     final a = d['amount'];
     final amount = a is num ? a.toInt() : int.tryParse('$a');
     if (amount == null || amount < 1 || amount > Money.max) return null;
-    String? wallet(dynamic v) =>
-        (v == 'main' || v == 'allowance' || v == 'savings')
-            ? v as String
-            : null;
+    // Dompet valid: Utama, Tabungan, 'allowance' (jatah generik), atau kode jatah aktif.
+    String? wallet(dynamic v) => (v == 'main' ||
+            v == 'allowance' ||
+            v == 'savings' ||
+            (v is String && core.pocketOf(v) != null))
+        ? v as String
+        : null;
     var date = _today;
     final ds = d['local_date'];
     if (ds is String && RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(ds)) {
@@ -754,6 +837,11 @@ class ChatController extends GetxController {
           ? now
           : DateTime(d.date.year, d.date.month, d.date.day, 12);
       PostResult res;
+      final target = expenseTarget(d);
+      // 'allowance' generik (pemasukan/transfer) → jatah aktif pertama.
+      String w(String? code) => code == 'allowance' && core.pockets.isNotEmpty
+          ? core.pockets.first.code
+          : code ?? 'main';
       if (d.action == 'edit') {
         if (d.kind == 'expense') {
           res = await core.engine.editExpense(
@@ -762,14 +850,15 @@ class ChatController extends GetxController {
                   amount: d.amount,
                   categoryId: d.categoryId,
                   note: d.note,
-                  mode: d.wallet != null ? 'single' : 'auto',
-                  walletCode: d.wallet,
+                  mode: target.single != null ? 'single' : 'auto',
+                  walletCode: target.single,
+                  pocket: target.pocket,
                   occurredAt: at,
                   source: 'ai',
                   idempotencyKey: d.idem));
         } else if (d.kind == 'income') {
           res = await core.engine.editIncome(d.targetTxId!,
-              wallet: d.wallet ?? 'main',
+              wallet: w(d.wallet),
               amount: d.amount,
               categoryId: d.categoryId,
               note: d.note,
@@ -777,8 +866,8 @@ class ChatController extends GetxController {
               idem: d.idem);
         } else {
           res = await core.engine.editTransfer(d.targetTxId!,
-              from: d.from!,
-              to: d.to!,
+              from: w(d.from),
+              to: w(d.to),
               amount: d.amount,
               note: d.note,
               at: at,
@@ -787,7 +876,7 @@ class ChatController extends GetxController {
         }
       } else if (d.kind == 'income') {
         res = await core.engine.addIncome(
-            wallet: d.wallet ?? 'main',
+            wallet: w(d.wallet),
             amount: d.amount,
             categoryId: 'ci_other',
             note: d.note,
@@ -796,8 +885,8 @@ class ChatController extends GetxController {
             idem: d.idem);
       } else if (d.kind == 'transfer') {
         res = await core.engine.transfer(
-            from: d.from!,
-            to: d.to!,
+            from: w(d.from),
+            to: w(d.to),
             amount: d.amount,
             note: d.note,
             at: at,
@@ -808,8 +897,9 @@ class ChatController extends GetxController {
             amount: d.amount,
             categoryId: d.categoryId,
             note: d.note.isEmpty ? null : d.note,
-            mode: d.wallet != null ? 'single' : 'auto',
-            walletCode: d.wallet,
+            mode: target.single != null ? 'single' : 'auto',
+            walletCode: target.single,
+            pocket: target.pocket,
             occurredAt: at,
             source: 'ai',
             idempotencyKey: d.idem));
@@ -824,9 +914,12 @@ class ChatController extends GetxController {
       d.txId = res.txId;
       d.state.value = 'saved';
       await core.refresh(roll: false);
+      final pk = core.pocketOf(target.pocket);
       await _say(d.action == 'edit'
           ? '✅ Pengeluaran diperbarui · Dana transaksi lama sudah dikoreksi.'
-          : '✅ Tercatat · Sisa jatah ${Money.fmt(core.allowance.value)}');
+          : (d.kind == 'expense' && pk != null
+              ? '✅ Tercatat · Sisa ${pk.name} ${Money.fmt(pk.balance)}'
+              : '✅ Tercatat'));
     } catch (e) {
       d.state.value = 'pending';
       await _say('Gagal menyimpan: $e', error: true);
@@ -842,11 +935,15 @@ class ChatController extends GetxController {
       return;
     }
     d.state.value = 'edited';
+    final target = expenseTarget(d);
     Get.toNamed('/expense', arguments: {
       'amount': d.amount,
       'categoryId': d.categoryId,
       'note': d.note,
-      'source': d.wallet ?? 'auto',
+      'source': target.single == null
+          ? 'auto'
+          : (isPocket(target.single) ? 'pocket' : target.single),
+      'pocket': target.pocket,
       'date': d.date,
       'fromAi': true,
     });
@@ -1310,25 +1407,41 @@ class DraftCard extends StatelessWidget {
       core.tick.value;
       final st = d.state.value;
       Map<String, int> parts = {};
-      if (d.action == 'create' &&
-          d.kind == 'expense' &&
-          core.plan.value != null) {
-        final single = d.wallet != null;
+      final isExpense = d.kind == 'expense' && d.action != 'delete';
+      final target = isExpense ? chat.expenseTarget(d) : null;
+      final pocket = core.pocketOf(target?.pocket);
+      if (d.action == 'create' && isExpense && pocket != null) {
         final r = allocate(
             amount: d.amount,
-            single: single,
-            targetWallet: d.wallet,
+            single: target!.single != null,
+            targetWallet: target.single,
             balances: {
-              'allowance': core.allowance.value,
+              for (final p in core.pockets) p.code: p.balance,
               'savings': core.savings.value,
               'main': core.main.value
             },
-            order: core.plan.value!.overflowOrder,
-            allowMainOverdraft: core.plan.value!.allowMainOverdraft);
+            order: pocket.plan.fundingOrder,
+            allowMainOverdraft: pocket.plan.allowMainOverdraft);
         parts = r.isShortage
             ? {}
             : {for (final l in r.legs) l.walletCode: l.amount};
       }
+      // Ganti jatah langsung dari kartu (bila >1 jatah & masih draft).
+      Future<void> changePocket() async {
+        final r = await showChoiceSheet<String>(
+          title: 'Bebankan ke jatah',
+          selected: pocket?.code ?? '',
+          options: [
+            for (final p in core.pockets)
+              ChoiceOption(p.code, p.name, 'Sisa ${Money.fmt(p.balance)}'),
+          ],
+        );
+        if (r != null) {
+          d.pocket = r;
+          d.state.refresh();
+        }
+      }
+
       return Container(
         margin: const EdgeInsets.only(bottom: 8, top: 2),
         padding: const EdgeInsets.all(14),
@@ -1365,6 +1478,26 @@ class DraftCard extends StatelessWidget {
                 style: TextStyle(color: c.textSecondary, fontSize: 13)),
           if (d.note.isNotEmpty)
             Text(d.note, style: TextStyle(color: c.textMuted, fontSize: 13)),
+          if (pocket != null && core.pockets.length > 1)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: st == 'pending' ? changePocket : null,
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(pocket.meta.icon, size: 15, color: pocket.meta.color),
+                  const SizedBox(width: 6),
+                  Text('Jatah: ${pocket.name}',
+                      style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: c.textSecondary)),
+                  if (st == 'pending')
+                    Icon(Icons.keyboard_arrow_down_rounded,
+                        size: 18, color: c.textMuted),
+                ]),
+              ),
+            ),
           if (d.action == 'edit')
             Text('Dana lama akan dikoreksi ke dompet asal.',
                 style: TextStyle(color: c.textMuted, fontSize: 13)),

@@ -6,7 +6,8 @@ import 'package:jatah/modules/home/home_page.dart';
 import '../engine/test_helpers.dart';
 
 void main() {
-  testWidgets('Beranda: fokus input membuka mode chat, strip saldo tampil, teks tetap',
+  testWidgets(
+      'Beranda: fokus input membuka mode chat, strip saldo tampil, teks tetap',
       (tester) async {
     late CoreController core;
     await tester.runAsync(() async {
@@ -19,7 +20,8 @@ void main() {
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
 
-    await tester.pumpWidget(const GetMaterialApp(home: Scaffold(body: HomePage())));
+    await tester
+        .pumpWidget(const GetMaterialApp(home: Scaffold(body: HomePage())));
     await tester.pump();
     final h = Get.find<HomeController>();
     expect(h.chatOpen.value, isFalse);

@@ -132,6 +132,7 @@ class SettingsPage extends StatelessWidget {
           ),
           SettingsGroup(label: 'Jatah', children: [
             Obx(() {
+              final pockets = core.pockets;
               final plan = core.plan.value;
               return SettingsTile(
                 icon: Icons.event_available_rounded,
@@ -141,7 +142,9 @@ class SettingsPage extends StatelessWidget {
                     ? 'Perubahan berlaku periode berikutnya'
                     : (plan == null
                         ? 'Belum diatur'
-                        : '${plan.label} · ${Money.fmt(plan.amount)}'),
+                        : (pockets.length > 1
+                            ? '${pockets.length} jatah · ${pockets.map((p) => p.name).join(', ')}'
+                            : '${plan.label} · ${Money.fmt(plan.amount)}')),
                 onTap: () => Get.toNamed('/settings/plan'),
               );
             }),

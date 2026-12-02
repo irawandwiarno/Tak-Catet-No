@@ -7,8 +7,14 @@ class ExpenseController extends GetxController {
   final amountCtrl = TextEditingController();
   final noteCtrl = TextEditingController();
   final amount = 0.obs;
-  final source = 'auto'.obs; // auto | allowance | savings | main
+
+  /// auto (jatah → Tabungan → Utama) | pocket (jatah terpilih saja) | savings | main
+  final source = 'auto'.obs;
   final categoryId = 'c_food'.obs;
+
+  /// Jatah yang dibebani. Mengikuti default kategori sampai user memilih sendiri.
+  final pocket = RxnString();
+  bool _pocketPicked = false;
   final date = Rx<DateTime>(dOnly(DateTime.now()));
   final saving = false.obs;
   final fromAi = false.obs;
@@ -26,22 +32,64 @@ class ExpenseController extends GetxController {
     }
     if (a['categoryId'] != null) categoryId.value = a['categoryId'] as String;
     if (a['note'] != null) noteCtrl.text = a['note'] as String;
-    if (a['source'] != null) source.value = a['source'] as String;
+    if (a['source'] != null) _applySource(a['source'] as String);
+    if (a['pocket'] != null && core.pocketOf(a['pocket'] as String) != null) {
+      pocket.value = a['pocket'] as String;
+      _pocketPicked = true;
+    }
     if (a['date'] != null) date.value = dOnly(a['date'] as DateTime);
     editTxId = a['editTxId'] as String?;
     fromAi.value = a['fromAi'] == true;
     _origSource = fromAi.value ? 'ai' : 'manual';
+    _followCategory();
     () async {
       if (a['categoryId'] == null) {
         final last = await core.engine.getSetting('last_used_category_id');
-        if (last != null) categoryId.value = last;
+        if (last != null) setCategory(last);
       }
       if (a['source'] == null) {
         final def = await core.engine.getSetting('default_expense_source');
-        if (def != null) source.value = def;
+        if (def != null)
+          source.value = def == 'pocket' || def == 'allowance'
+              ? 'pocket'
+              : (def == 'savings' || def == 'main' ? def : 'auto');
       }
     }();
   }
+
+  /// Sumber dari argumen lama: kode dompet jatah → 'pocket' + pilih jatahnya.
+  void _applySource(String s) {
+    if (isPocket(s)) {
+      source.value = 'pocket';
+      if (core.pocketOf(s) != null) {
+        pocket.value = s;
+        _pocketPicked = true;
+      }
+    } else {
+      source.value = (s == 'savings' || s == 'main') ? s : 'auto';
+    }
+  }
+
+  void setCategory(String id) {
+    categoryId.value = id;
+    _followCategory();
+  }
+
+  void pickPocket(String code) {
+    pocket.value = code;
+    _pocketPicked = true;
+  }
+
+  /// Jatah mengikuti default kategori (bila user belum memilih sendiri).
+  void _followCategory() {
+    if (_pocketPicked && core.pocketOf(pocket.value) != null) return;
+    final cat = core.categoryById(categoryId.value);
+    final def = core.pocketOf(cat?['default_wallet'] as String?);
+    pocket.value =
+        def?.code ?? (core.pockets.isEmpty ? null : core.pockets.first.code);
+  }
+
+  Pocket? get selectedPocket => core.pocketOf(pocket.value);
 
   @override
   void onClose() {
@@ -50,21 +98,28 @@ class ExpenseController extends GetxController {
     super.onClose();
   }
 
+  /// Dompet tujuan untuk mode single (null = auto).
+  String? get _singleWallet => switch (source.value) {
+        'pocket' => pocket.value,
+        'savings' || 'main' => source.value,
+        _ => null,
+      };
+
   AllocationResult? get preview {
-    final plan = core.plan.value;
-    if (plan == null || amount.value < 1) return null;
-    final single = source.value != 'auto';
+    final pk = selectedPocket;
+    if (pk == null || amount.value < 1) return null;
+    final target = _singleWallet;
     return allocate(
       amount: amount.value,
-      single: single,
-      targetWallet: single ? source.value : null,
+      single: target != null,
+      targetWallet: target,
       balances: {
-        'allowance': core.allowance.value,
+        for (final p in core.pockets) p.code: p.balance,
         'savings': core.savings.value,
-        'main': core.main.value
+        'main': core.main.value,
       },
-      order: plan.overflowOrder,
-      allowMainOverdraft: plan.allowMainOverdraft,
+      order: pk.plan.fundingOrder,
+      allowMainOverdraft: pk.plan.allowMainOverdraft,
     );
   }
 
@@ -103,13 +158,14 @@ class ExpenseController extends GetxController {
     if (saving.value || !valid) return;
     saving.value = true;
     try {
-      final single = source.value != 'auto';
+      final target = _singleWallet;
       final draft = ExpenseDraft(
         amount: amount.value,
         categoryId: categoryId.value,
         note: noteCtrl.text.trim().isEmpty ? null : noteCtrl.text.trim(),
-        mode: single ? 'single' : 'auto',
-        walletCode: single ? source.value : null,
+        mode: target != null ? 'single' : 'auto',
+        walletCode: target,
+        pocket: pocket.value,
         occurredAt: occurredAt,
         source: _origSource,
         idempotencyKey: _idem,
@@ -134,8 +190,11 @@ class ExpenseController extends GetxController {
       } else {
         Get.back();
       }
+      final pk = selectedPocket;
       AppToast.success(
-          'Tercatat · Sisa jatah ${Money.fmt(core.allowance.value)}',
+          pk == null
+              ? 'Tercatat'
+              : 'Tercatat · Sisa ${pk.name} ${Money.fmt(pk.balance)}',
           actionLabel: 'Urungkan', onAction: () async {
         try {
           await core.engine.voidTx(txId, reason: 'Diurungkan');
@@ -177,6 +236,65 @@ class ExpenseController extends GetxController {
   }
 }
 
+/// Pilihan jatah horizontal: titik warna, nama, sisa saldo.
+class PocketPicker extends StatelessWidget {
+  const PocketPicker(
+      {super.key,
+      required this.pockets,
+      required this.selected,
+      required this.onPick});
+  final List<Pocket> pockets;
+  final String? selected;
+  final ValueChanged<String> onPick;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return SizedBox(
+      height: 58,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: pockets.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (_, i) {
+          final p = pockets[i];
+          final on = p.code == selected;
+          return GestureDetector(
+            onTap: () => onPick(p.code),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: const EdgeInsets.fromLTRB(12, 8, 14, 8),
+              decoration: BoxDecoration(
+                color: on ? p.meta.color.withValues(alpha: .12) : c.surface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                    color: on ? p.meta.color : c.border, width: on ? 1.5 : 1),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(p.meta.icon, size: 18, color: p.meta.color),
+                const SizedBox(width: 8),
+                Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(p.name,
+                          style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary)),
+                      MoneyText(p.balance,
+                          short: true,
+                          style: TextStyle(fontSize: 12, color: c.textMuted)),
+                    ]),
+              ]),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class ExpensePage extends StatelessWidget {
   const ExpensePage({super.key});
 
@@ -210,27 +328,47 @@ class ExpensePage extends StatelessWidget {
             QuickChips(
                 values: const [5000, 10000, 15000, 20000, 30000, 50000],
                 onTap: e.setAmount),
+            // ── Jatah yang dibebani (bila lebih dari satu) ──
+            Obx(() {
+              core.tick.value;
+              if (core.pockets.length < 2) return const SizedBox.shrink();
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const SectionHeader('Dibebankan ke'),
+                    PocketPicker(
+                      pockets: core.pockets,
+                      selected: e.pocket.value,
+                      onPick: e.pickPocket,
+                    ),
+                  ]);
+            }),
             const SectionHeader('Sumber dana'),
-            Obx(() => Wrap(spacing: 8, children: [
-                  for (final s in const {
-                    'auto': 'Auto',
-                    'allowance': 'Jatah',
-                    'savings': 'Tabungan',
-                    'main': 'Utama'
-                  }.entries)
-                    ChoiceChip(
-                        label: Text(s.value),
-                        selected: e.source.value == s.key,
-                        onSelected: (_) => e.source.value = s.key),
-                ])),
+            Obx(() {
+              final name = e.selectedPocket?.name ?? 'Jatah';
+              return Wrap(spacing: 8, children: [
+                for (final s in {
+                  'auto': 'Auto',
+                  'pocket': core.pockets.length > 1 ? '$name saja' : 'Jatah',
+                  'savings': 'Tabungan',
+                  'main': 'Utama'
+                }.entries)
+                  ChoiceChip(
+                      label: Text(s.value),
+                      selected: e.source.value == s.key,
+                      onSelected: (_) => e.source.value = s.key),
+              ]);
+            }),
             const SizedBox(height: 8),
             Obx(() {
               core.tick.value;
               e.amount.value;
               e.source.value;
+              e.pocket.value;
               final p = e.preview;
               if (e.source.value == 'auto' && p == null) {
-                return Text('Urutan: Jatah → Tabungan → Utama',
+                return Text(
+                    'Urutan: ${e.selectedPocket?.name ?? 'Jatah'} → Tabungan → Utama',
                     style: TextStyle(color: c.textMuted, fontSize: 13));
               }
               if (p == null) return const SizedBox.shrink();
@@ -255,7 +393,7 @@ class ExpensePage extends StatelessWidget {
                   for (final cat in cats)
                     InkWell(
                       borderRadius: BorderRadius.circular(14),
-                      onTap: () => e.categoryId.value = cat['id'] as String,
+                      onTap: () => e.setCategory(cat['id'] as String),
                       child: Container(
                         decoration: BoxDecoration(
                             color: e.categoryId.value == cat['id']
@@ -322,6 +460,7 @@ class ExpensePage extends StatelessWidget {
             core.tick.value;
             e.amount.value;
             e.source.value;
+            e.pocket.value;
             final ok = e.valid && !e.saving.value;
             return Row(children: [
               if (e.editTxId == null)

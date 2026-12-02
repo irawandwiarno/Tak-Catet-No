@@ -189,7 +189,16 @@ class _BalanceStrip extends StatelessWidget {
               border: Border.all(color: c.border),
               borderRadius: BorderRadius.circular(16)),
           child: Obx(() => Row(children: [
-                item(WalletMeta.allowance, core.allowance.value),
+                // Total semua jatah; jumlah jatah ditampilkan bila lebih dari satu.
+                item(
+                    WalletMeta(
+                        'allowance',
+                        core.pockets.length > 1
+                            ? 'Jatah (${core.pockets.length})'
+                            : 'Jatah',
+                        WalletMeta.allowance.color,
+                        WalletMeta.allowance.icon),
+                    core.allowance.value),
                 item(WalletMeta.main, core.main.value),
                 item(WalletMeta.savings, core.savings.value),
                 Icon(Icons.keyboard_arrow_down_rounded, color: c.textMuted),
@@ -222,7 +231,6 @@ class _Banner extends StatelessWidget {
         );
     return Obx(() {
       core.tick.value;
-      final p = core.period.value;
       final plan = core.plan.value;
       if (core.clockBlocked.value) {
         return box(
@@ -237,12 +245,22 @@ class _Banner extends StatelessWidget {
             action: 'Tambah',
             onTap: () => showAdjustSheet(wallet: 'main', direction: 'in'));
       }
-      if (p != null &&
-          plan != null &&
-          p.refilledAmount < plan.amount &&
-          p.status == 'open') {
+      // Jatah mana pun yang tidak terisi penuh di periode berjalan.
+      var short = 0;
+      final names = <String>[];
+      for (final pk in core.pockets) {
+        final per = pk.period;
+        if (per != null &&
+            per.status == 'open' &&
+            per.refilledAmount < pk.plan.amount) {
+          short += pk.plan.amount - per.refilledAmount;
+          names.add(pk.name);
+        }
+      }
+      if (short > 0) {
+        final which = core.pockets.length > 1 ? ' (${names.join(', ')})' : '';
         return box(
-            'Modal kurang ${Money.fmt(plan.amount - p.refilledAmount)} untuk mengisi jatah penuh.',
+            'Modal kurang ${Money.fmt(short)} untuk mengisi jatah penuh$which.',
             action: 'Tambah',
             onTap: () => showAdjustSheet(wallet: 'main', direction: 'in'));
       }
@@ -320,8 +338,24 @@ class _WalletMini extends StatelessWidget {
   }
 }
 
-class AllowanceHero extends StatelessWidget {
+/// Kartu jatah di Beranda: satu jatah = satu kartu; lebih dari satu =
+/// kartu bisa digeser + indikator titik.
+class AllowanceHero extends StatefulWidget {
   const AllowanceHero({super.key});
+
+  @override
+  State<AllowanceHero> createState() => _AllowanceHeroState();
+}
+
+class _AllowanceHeroState extends State<AllowanceHero> {
+  final _page = PageController();
+  int _index = 0;
+
+  @override
+  void dispose() {
+    _page.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -329,10 +363,56 @@ class AllowanceHero extends StatelessWidget {
     final c = AppColors.of(context);
     return Obx(() {
       core.tick.value;
-      final p = core.period.value;
-      final plan = core.plan.value;
-      final bal = core.allowance.value;
-      final budget = (p?.budgetAmount ?? 0) + (p?.topupAmount ?? 0);
+      core.nowTick.value;
+      final pockets = core.pockets.toList();
+      if (pockets.isEmpty) return const SizedBox.shrink();
+      if (pockets.length == 1) return _PocketCard(pockets.first);
+      final i = _index.clamp(0, pockets.length - 1);
+      return Column(children: [
+        SizedBox(
+          height: 214,
+          child: PageView.builder(
+            controller: _page,
+            itemCount: pockets.length,
+            onPageChanged: (v) => setState(() => _index = v),
+            itemBuilder: (_, k) => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: _PocketCard(pockets[k]),
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          for (var k = 0; k < pockets.length; k++)
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              width: k == i ? 18 : 6,
+              height: 6,
+              decoration: BoxDecoration(
+                color: k == i ? pockets[k].meta.color : c.border,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+        ]),
+      ]);
+    });
+  }
+}
+
+class _PocketCard extends StatelessWidget {
+  const _PocketCard(this.pocket);
+  final Pocket pocket;
+
+  @override
+  Widget build(BuildContext context) {
+    final core = Get.find<CoreController>();
+    final c = AppColors.of(context);
+    {
+      final p = pocket.period;
+      final plan = pocket.plan;
+      final bal = pocket.balance;
+      final budget = pocket.budget;
       final double pct =
           budget <= 0 ? 0.0 : (bal / budget).clamp(0.0, 1.0).toDouble();
       String status;
@@ -352,7 +432,7 @@ class AllowanceHero extends StatelessWidget {
       }
       var sub = '';
       String? perDay;
-      if (p != null && plan != null) {
+      if (p != null) {
         final end = DateTime(
             p.endDate.year, p.endDate.month, p.endDate.day, plan.boundaryHour);
         final diff = end.difference(core.nowTick.value);
@@ -380,8 +460,17 @@ class AllowanceHero extends StatelessWidget {
             borderRadius: BorderRadius.circular(20)),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Row(children: [
+            Icon(pocket.meta.icon, size: 16, color: pocket.meta.color),
+            const SizedBox(width: 6),
             Expanded(
-                child: Text((plan?.label ?? 'Jatah').toUpperCase(),
+                // "MAKAN · HARIAN" bila bernama, selain itu "JATAH HARIAN".
+                child: Text(
+                    ((plan.name?.trim().isNotEmpty ?? false)
+                            ? '${pocket.name} · ${plan.label.replaceFirst('Jatah ', '')}'
+                            : plan.label)
+                        .toUpperCase(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
@@ -430,6 +519,6 @@ class AllowanceHero extends StatelessWidget {
                     style: TextStyle(fontSize: 13, color: c.textSecondary))),
         ]),
       );
-    });
+    }
   }
 }

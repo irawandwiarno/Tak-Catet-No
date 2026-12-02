@@ -68,13 +68,44 @@ class WalletMeta {
 
   static const main = WalletMeta('main', 'Utama', Color(0xFF6366F1),
       Icons.account_balance_wallet_outlined);
+
+  /// Jatah pertama (default bila daftar jatah belum dimuat).
   static const allowance = WalletMeta(
       'allowance', 'Jatah', Color(0xFF10B981), Icons.event_available_outlined);
   static const savings = WalletMeta(
       'savings', 'Tabungan', Color(0xFFF59E0B), Icons.savings_outlined);
-  static const all = [main, allowance, savings];
-  static WalletMeta of(String code) =>
-      all.firstWhere((w) => w.code == code, orElse: () => main);
+
+  static List<WalletMeta> _pockets = const [allowance];
+  static Map<String, WalletMeta> _archived = const {};
+
+  /// Daftarkan jatah aktif (urut tampil) dan jatah yang sudah dihapus
+  /// (agar riwayat lama tetap bernama). Dipanggil CoreController.
+  static void register(
+      List<WalletMeta> active, Map<String, WalletMeta> archived) {
+    _pockets = active.isEmpty ? const [allowance] : List.unmodifiable(active);
+    _archived = Map.unmodifiable(archived);
+  }
+
+  /// Jatah aktif.
+  static List<WalletMeta> get pockets => _pockets;
+
+  /// Semua dompet aktif: Utama, jatah-jatah, Tabungan.
+  static List<WalletMeta> get all => [main, ..._pockets, savings];
+
+  static WalletMeta of(String code) {
+    for (final w in all) {
+      if (w.code == code) return w;
+    }
+    return _archived[code] ?? main;
+  }
+
+  /// Ikon sesuai tipe periode jatah.
+  static IconData iconForPlanType(String type) => switch (type) {
+        'weekly' => Icons.date_range_rounded,
+        'monthly' => Icons.calendar_month_rounded,
+        'custom_days' => Icons.event_repeat_rounded,
+        _ => Icons.today_rounded,
+      };
 }
 
 IconData iconFor(String? name) {

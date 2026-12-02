@@ -555,6 +555,7 @@ Future<void> showTxDetail(String id) async {
         'categoryId': d['category_id'],
         'note': d['note'],
         'source': single ? (d['target_wallet'] ?? 'auto') : 'auto',
+        if (period?['wallet_code'] != null) 'pocket': period!['wallet_code'],
         'date': at,
       };
 
@@ -622,6 +623,8 @@ Future<void> showTxDetail(String id) async {
     card([
       infoRow('Waktu', '${fmtDate(at)} · ${fmtTime(at)}'),
       if (note.isNotEmpty) infoRow('Catatan', note),
+      if (type == 'expense' && period?['wallet_code'] != null)
+        infoRow('Jatah', WalletMeta.of(period!['wallet_code'] as String).name),
       if (period != null) infoRow('Periode', '${period['key']}'),
       if (d['reverses_tx_id'] != null)
         infoRow('Keterangan', 'Mengoreksi transaksi sebelumnya'),

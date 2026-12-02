@@ -98,6 +98,13 @@ class JatahEngine {
     return await planForWallet(code, ex) == null ? null : code;
   }
 
+  /// Tolak dompet jatah yang sudah dihapus (riwayatnya tetap ada).
+  Future<void> _assertActive(DatabaseExecutor txn, String? code) async {
+    if (isPocket(code) && await planForWallet(code!, txn) == null) {
+      throw EngineException('Jatah ini sudah tidak aktif.');
+    }
+  }
+
   Future<void> setCategoryPocket(String categoryId, String? pocket) =>
       db.update('categories', {'default_wallet': pocket, 'updated_at': _nowMs},
           where: 'id=?', whereArgs: [categoryId]);
@@ -622,6 +629,7 @@ class JatahEngine {
     if (d.amount < 1 || d.amount > Money.max)
       throw EngineException('Nominal tidak valid.');
     final single = d.mode == 'single';
+    if (single) await _assertActive(txn, d.walletCode);
 
     // Jatah yang dibebani: eksplisit → dompet single (bila jatah) →
     // default kategori → jatah pertama.
@@ -739,6 +747,7 @@ class JatahEngine {
           columns: ['id'], where: 'idempotency_key=?', whereArgs: [idem]);
       if (ex.isNotEmpty) return PostResult.ok(ex.first['id'] as String);
     }
+    await _assertActive(txn, wallet);
     final at = atIn ?? now();
     final ld = ymd(effectiveDate(at, plan.boundaryHour));
     final open = await _openPeriodFor(txn, [wallet]);
@@ -801,6 +810,7 @@ class JatahEngine {
     return db.transaction((txn) async {
       final report = await _ensureUpToNow(txn);
       final plan = (await activePlan(txn))!;
+      await _assertActive(txn, wallet);
       final bal = await _bal(txn, wallet);
       if (amount > bal && !(wallet == 'main' && plan.allowMainOverdraft))
         return PostResult.shortage(amount - bal);
@@ -872,6 +882,8 @@ class JatahEngine {
           columns: ['id'], where: 'idempotency_key=?', whereArgs: [idem]);
       if (ex.isNotEmpty) return PostResult.ok(ex.first['id'] as String);
     }
+    await _assertActive(txn, from);
+    await _assertActive(txn, to);
     final bal = await _bal(txn, from);
     if (amount > bal && !(from == 'main' && plan.allowMainOverdraft)) {
       return PostResult.shortage(amount - bal);

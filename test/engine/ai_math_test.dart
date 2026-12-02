@@ -55,6 +55,30 @@ void main() {
       expect(r.fullPeriods, 2);
       expect(r.fundedUntil, DateTime(2027, 2, 28));
     });
+    test('computeAll: Harian 30rb + Mingguan 200rb dari Utama 500rb', () {
+      // Rabu 2 Des. Isi berikutnya: Harian tiap hari mulai 3 Des,
+      // Mingguan Senin 7 Des. 3–6 Des: 4×30rb → 380rb; 7 Des: 30rb + 200rb
+      // → 150rb; 8–12 Des: 5×30rb → 0; 13 Des tidak cukup.
+      final r = RunwayCalc.computeAll(
+          [plan('daily', 30000), plan('weekly', 200000)],
+          DateTime(2026, 12, 2),
+          500000);
+      expect(r.refills, 11);
+      expect(r.remainder, 0);
+      expect(r.fundedUntil, DateTime(2026, 12, 12));
+      expect(r.days, 11);
+      expect(r.capped, isFalse);
+    });
+
+    test('computeAll: satu jatah = compute biasa', () {
+      final one = RunwayCalc.computeAll(
+          [plan('daily', 50000)], DateTime(2026, 12, 2), 1500000);
+      final single = RunwayCalc.compute(
+          plan('daily', 50000), DateTime(2026, 12, 2), 1500000);
+      expect(one.fundedUntil, single.fundedUntil);
+      expect(one.days, single.days);
+    });
+
     test('Utama kosong: hanya periode berjalan', () {
       final r =
           RunwayCalc.compute(plan('daily', 50000), DateTime(2026, 12, 2), 0);

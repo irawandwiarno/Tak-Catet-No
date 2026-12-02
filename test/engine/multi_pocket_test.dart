@@ -186,6 +186,9 @@ void main() {
     expect((await e.activePlans()).map((p) => p.walletCode),
         ['allowance', weekly]);
     expect(await e.pocketForCategory('c_home'), isNull);
+    // Jatah yang sudah dihapus tidak bisa menerima/mengeluarkan dana lagi.
+    await expectLater(e.transfer(from: 'main', to: monthly, amount: 1000),
+        throwsA(isA<EngineException>()));
     await expectLater(
         e.removePocket(weekly).then((_) => e.removePocket('allowance')),
         throwsA(isA<EngineException>()),

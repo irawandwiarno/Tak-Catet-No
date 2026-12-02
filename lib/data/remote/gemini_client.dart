@@ -68,11 +68,17 @@ class GeminiClient {
                 'type': 'STRING',
                 'enum': ['auto', 'allowance', 'savings', 'main']
               },
+              'jatah': {
+                'type': 'STRING',
+                'description':
+                    'Nama jatah yang dibebani; kosong = ikut kategori'
+              },
               'local_date': {'type': 'STRING'}
             },
             'required': ['amount', 'wallet_code']
           }
         },
+        // Kode dompet tanpa enum: kode jatah dinamis (allowance, allowance_2, ...).
         {
           'name': 'create_income',
           'description': 'Draft pemasukan.',
@@ -83,7 +89,7 @@ class GeminiClient {
               'note': {'type': 'STRING'},
               'wallet_code': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings']
+                'description': 'main | savings | kode jatah'
               }
             },
             'required': ['amount']
@@ -98,11 +104,11 @@ class GeminiClient {
               'amount': {'type': 'INTEGER'},
               'from': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings']
+                'description': 'main | savings | kode jatah'
               },
               'to': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings']
+                'description': 'main | savings | kode jatah'
               },
               'note': {'type': 'STRING'}
             },
@@ -147,15 +153,15 @@ class GeminiClient {
               'local_date': {'type': 'STRING'},
               'wallet_code': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings', 'auto']
+                'description': 'auto | main | savings | kode jatah'
               },
               'from': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings']
+                'description': 'main | savings | kode jatah'
               },
               'to': {
                 'type': 'STRING',
-                'enum': ['main', 'allowance', 'savings']
+                'description': 'main | savings | kode jatah'
               }
             },
             'required': ['transaction_id']

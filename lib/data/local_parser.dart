@@ -113,7 +113,25 @@ class LocalParser {
     return _walletAlias[name];
   }
 
+  /// Nama jatah (huruf kecil) → kode dompet. Diisi CoreController saat refresh
+  /// agar "dari jatah bensin" / "pakai kos" menunjuk jatah yang tepat.
+  static Map<String, String> pocketNames = const {};
+
+  /// Jatah yang disebut namanya, mis. "dari jatah bensin", "pakai makan".
+  static String? explicitPocket(String text) {
+    if (pocketNames.isEmpty) return null;
+    final names = pocketNames.keys.toList()
+      ..sort((a, b) => b.length.compareTo(a.length)); // nama terpanjang dulu
+    final alt = names.map(RegExp.escape).join('|');
+    final m = RegExp(
+            r'\b(?:dari|pakai|gunakan|ke|di)\s+(?:jatah\s+)?(' + alt + r')\b')
+        .firstMatch(text.toLowerCase());
+    return m == null ? null : pocketNames[m.group(1)];
+  }
+
   static String? explicitWallet(String text) {
+    final pocket = explicitPocket(text);
+    if (pocket != null) return pocket;
     final pattern = RegExp(
         r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b');
     String? wallet;
@@ -127,7 +145,8 @@ class LocalParser {
     final explicit = explicitWallet(text);
     if (explicit != null) return explicit;
     if (aiChoice is String &&
-        const {'auto', 'allowance', 'savings', 'main'}.contains(aiChoice)) {
+        (const {'auto', 'allowance', 'savings', 'main'}.contains(aiChoice) ||
+            pocketNames.containsValue(aiChoice))) {
       return aiChoice;
     }
     return 'auto';

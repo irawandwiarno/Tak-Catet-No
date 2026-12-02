@@ -21,31 +21,10 @@ class WalletsPage extends StatelessWidget {
       child: Obx(() {
         core.tick.value;
         final total = core.total;
-        final plan = core.plan.value;
-        final p = core.period.value;
         final vals = {
-          'main': core.main.value,
-          'allowance': core.allowance.value,
-          'savings': core.savings.value
+          for (final w in WalletMeta.all) w.code: core.balanceOf(w.code)
         };
-        String info(String code) {
-          switch (code) {
-            case 'main':
-              final days = (plan == null || plan.amount == 0)
-                  ? 0
-                  : (vals['main']! ~/ plan.amount);
-              return 'Sumber refill · cukup untuk ±${days < 0 ? 0 : days} periode';
-            case 'allowance':
-              final budget = (p?.budgetAmount ?? 0) + (p?.topupAmount ?? 0);
-              final pct =
-                  budget <= 0 ? 0 : (vals['allowance']! * 100 ~/ budget);
-              return p == null
-                  ? 'Belum ada periode'
-                  : 'Periode ${fmtShort(p.startDate)} · sisa $pct%';
-            default:
-              return 'Menampung sisa jatah & buffer overflow';
-          }
-        }
+        String info(String code) => _walletCaption(code, core);
 
         return ListView(
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
@@ -285,11 +264,7 @@ class WalletDetailPage extends StatelessWidget {
         onRefresh: () => core.refresh(),
         child: Obx(() {
           core.tick.value;
-          final bal = d.code == 'main'
-              ? core.main.value
-              : (d.code == 'allowance'
-                  ? core.allowance.value
-                  : core.savings.value);
+          final bal = core.balanceOf(d.code);
           final s = d.summary;
           final filtered = d.q.value.isNotEmpty ||
               d.from.value != null ||
@@ -395,28 +370,32 @@ class WalletDetailPage extends StatelessWidget {
 
 /// Keterangan singkat peran dompet di bawah saldo.
 String _walletCaption(String code, CoreController core) {
-  final plan = core.plan.value;
-  switch (code) {
-    case 'main':
-      if (plan == null || plan.amount <= 0) return 'Sumber pengisian jatah';
-      final today = effectiveDate(DateTime.now(), plan.boundaryHour);
-      final r = RunwayCalc.compute(plan, today, core.main.value);
+  if (code == 'main') {
+    final plans = [for (final p in core.pockets) p.plan];
+    if (plans.isEmpty) return 'Sumber pengisian jatah';
+    final today = effectiveDate(DateTime.now(), plans.first.boundaryHour);
+    if (plans.length == 1) {
+      final r = RunwayCalc.compute(plans.first, today, core.main.value);
       return 'Mengisi jatah · cukup ${r.fullPeriods} periode lagi (s/d ${fmtShort(r.fundedUntil)})';
-    case 'allowance':
-      final p = core.period.value;
-      if (p == null) return 'Belum ada periode aktif';
-      final budget = p.budgetAmount + p.topupAmount;
-      final pct = budget <= 0
-          ? 0
-          : (core.allowance.value * 100 ~/ budget).clamp(0, 100);
-      final last = addDays(p.endDate, -1);
-      final range = p.startDate == last
-          ? fmtShort(p.startDate)
-          : '${fmtShort(p.startDate)} – ${fmtShort(last)}';
-      return 'Periode $range · sisa $pct%';
-    default:
-      return 'Menampung sisa jatah & cadangan';
+    }
+    final r = RunwayCalc.computeAll(plans, today, core.main.value);
+    return r.capped
+        ? 'Mengisi ${plans.length} jatah · cukup > 10 tahun'
+        : 'Mengisi ${plans.length} jatah · cukup s/d ${fmtShort(r.fundedUntil)} (${r.days} hari)';
   }
+  final pk = core.pocketOf(code);
+  if (pk != null) {
+    final p = pk.period;
+    if (p == null) return 'Belum ada periode aktif';
+    final budget = pk.budget;
+    final pct = budget <= 0 ? 0 : (pk.balance * 100 ~/ budget).clamp(0, 100);
+    final last = addDays(p.endDate, -1);
+    final range = p.startDate == last
+        ? fmtShort(p.startDate)
+        : '${fmtShort(p.startDate)} – ${fmtShort(last)}';
+    return 'Periode $range · sisa $pct%';
+  }
+  return 'Menampung sisa jatah & cadangan';
 }
 
 class _WalletHero extends StatelessWidget {
@@ -535,11 +514,7 @@ class AdjustController extends GetxController {
   final saving = false.obs;
   final _idem = const Uuid().v4();
 
-  int get balance => wallet.value == 'main'
-      ? core.main.value
-      : (wallet.value == 'allowance'
-          ? core.allowance.value
-          : core.savings.value);
+  int get balance => core.balanceOf(wallet.value);
   int get after =>
       dir.value == 'in' ? balance + amount.value : balance - amount.value;
 
@@ -674,11 +649,7 @@ class _AdjustViewState extends State<_AdjustView> {
         const _Label('Dompet'),
         _WalletChooser(
           selected: a.wallet.value,
-          balanceOf: (code) => code == 'main'
-              ? a.core.main.value
-              : (code == 'allowance'
-                  ? a.core.allowance.value
-                  : a.core.savings.value),
+          balanceOf: a.core.balanceOf,
           onChanged: (v) => a.wallet.value = v,
         ),
         const _Label('Detail'),
@@ -750,9 +721,14 @@ class TransferController extends GetxController {
   final saving = false.obs;
   final _idem = const Uuid().v4();
 
-  int bal(String code) => code == 'main'
-      ? core.main.value
-      : (code == 'allowance' ? core.allowance.value : core.savings.value);
+  int bal(String code) => core.balanceOf(code);
+
+  /// Jatah yang relevan untuk preset: jatah yang sedang dipilih di asal/tujuan,
+  /// selain itu jatah pertama.
+  Pocket? get _presetPocket =>
+      core.pocketOf(from.value) ??
+      core.pocketOf(to.value) ??
+      (core.pockets.isEmpty ? null : core.pockets.first);
   String? get error {
     if (from.value == to.value) return 'Dompet asal dan tujuan harus berbeda.';
     if (amount.value > bal(from.value) &&
@@ -775,15 +751,19 @@ class TransferController extends GetxController {
   }
 
   void presetSecure() {
-    from.value = 'allowance';
+    final pk = _presetPocket;
+    if (pk == null) return;
+    from.value = pk.code;
     to.value = 'savings';
-    setAmount(core.allowance.value);
+    setAmount(pk.balance);
   }
 
   void presetRefill() {
+    final pk = _presetPocket;
+    if (pk == null) return;
     from.value = 'savings';
-    to.value = 'allowance';
-    final need = (core.plan.value?.amount ?? 0) - core.allowance.value;
+    to.value = pk.code;
+    final need = pk.plan.amount - pk.balance;
     setAmount(need <= 0
         ? 0
         : (need > core.savings.value ? core.savings.value : need));
@@ -1121,47 +1101,61 @@ class _WalletChooser extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
-    return Row(children: [
-      for (final w in WalletMeta.all) ...[
-        if (w != WalletMeta.all.first) const SizedBox(width: 8),
-        Expanded(
-          child: GestureDetector(
-            onTap: () => onChanged(w.code),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 160),
-              padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-              decoration: BoxDecoration(
-                color: selected == w.code
-                    ? w.color.withValues(alpha: .10)
-                    : c.surface,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                    color: selected == w.code ? w.color : c.border,
-                    width: selected == w.code ? 1.5 : 1),
-              ),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Icon(w.icon, size: 18, color: w.color),
-                    const SizedBox(height: 6),
-                    Text(w.name,
-                        style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: c.textPrimary)),
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: Alignment.centerLeft,
-                      child: MoneyText(balanceOf(w.code),
-                          short: true,
-                          style: TextStyle(fontSize: 12, color: c.textMuted)),
-                    ),
-                  ]),
+    final wallets = WalletMeta.all;
+    Widget card(WalletMeta w) => GestureDetector(
+          onTap: () => onChanged(w.code),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+            decoration: BoxDecoration(
+              color: selected == w.code
+                  ? w.color.withValues(alpha: .10)
+                  : c.surface,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                  color: selected == w.code ? w.color : c.border,
+                  width: selected == w.code ? 1.5 : 1),
             ),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Icon(w.icon, size: 18, color: w.color),
+              const SizedBox(height: 6),
+              Text(w.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary)),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: MoneyText(balanceOf(w.code),
+                    short: true,
+                    style: TextStyle(fontSize: 12, color: c.textMuted)),
+              ),
+            ]),
           ),
-        ),
-      ],
-    ]);
+        );
+
+    // ≤3 dompet: sama rata selebar layar. Lebih (multi-jatah): geser horizontal.
+    if (wallets.length <= 3) {
+      return Row(children: [
+        for (var i = 0; i < wallets.length; i++) ...[
+          if (i > 0) const SizedBox(width: 8),
+          Expanded(child: card(wallets[i])),
+        ],
+      ]);
+    }
+    return SizedBox(
+      height: 84,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: wallets.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (_, i) => SizedBox(width: 104, child: card(wallets[i])),
+      ),
+    );
   }
 }
 

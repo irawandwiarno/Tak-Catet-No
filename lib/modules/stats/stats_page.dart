@@ -99,7 +99,11 @@ class StatsPage extends StatelessWidget {
         final delta = s.prevTotal.value == 0
             ? null
             : ((s.total.value - s.prevTotal.value) * 100 ~/ s.prevTotal.value);
-        final budgetDay = plan == null ? 0 : plan.amount ~/ plan.approxDays;
+        // Garis anggaran harian = jumlah setara-harian semua jatah.
+        final budgetDay = plan == null
+            ? 0
+            : core.pockets
+                .fold<int>(0, (a, p) => a + p.plan.amount ~/ p.plan.approxDays);
         final wealth = core.total;
         Widget stat(String label, String value, {String? sub}) => Expanded(
               child: Container(

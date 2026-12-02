@@ -1,9 +1,30 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:jatah/core/theme/app_theme.dart';
+import 'package:jatah/data/local_parser.dart';
 import 'package:jatah/data/query_repo.dart';
 import 'package:jatah/domain/engine/jatah_engine.dart';
 import 'package:jatah/domain/models.dart';
+
+/// Satu jatah aktif: plan, periode berjalan, saldo, dan tampilannya.
+class Pocket {
+  Pocket(
+      {required this.plan,
+      required this.period,
+      required this.balance,
+      required this.meta});
+  final BudgetPlan plan;
+  final Period? period;
+  final int balance;
+  final WalletMeta meta;
+
+  String get code => plan.walletCode;
+  String get name => plan.displayName;
+
+  /// Anggaran periode berjalan (isi + top-up).
+  int get budget => (period?.budgetAmount ?? 0) + (period?.topupAmount ?? 0);
+}
 
 /// State global reaktif: saldo, plan, periode, tema, privasi. Memicu rollover saat resume/tiap 60 dtk.
 class CoreController extends GetxController with WidgetsBindingObserver {
@@ -12,8 +33,13 @@ class CoreController extends GetxController with WidgetsBindingObserver {
   final QueryRepo repo;
 
   final main = 0.obs;
+
+  /// Total saldo SEMUA jatah. Untuk per jatah lihat [pockets].
   final allowance = 0.obs;
   final savings = 0.obs;
+
+  /// Jatah aktif, urut tampil. [plan]/[period] = jatah pertama.
+  final pockets = <Pocket>[].obs;
   final plan = Rxn<BudgetPlan>();
   final period = Rxn<Period>();
   final pendingReport = Rxn<RolloverReport>();
@@ -28,6 +54,58 @@ class CoreController extends GetxController with WidgetsBindingObserver {
   bool _busy = false;
 
   int get total => main.value + allowance.value + savings.value;
+
+  Pocket? pocketOf(String? code) {
+    for (final p in pockets) {
+      if (p.code == code) return p;
+    }
+    return null;
+  }
+
+  /// Saldo dompet apa pun (Utama, Tabungan, atau jatah).
+  int balanceOf(String code) => switch (code) {
+        'main' => main.value,
+        'savings' => savings.value,
+        _ => pocketOf(code)?.balance ?? 0,
+      };
+
+  Future<void> _loadPockets(Map<String, int> balances) async {
+    final plans = await engine.activePlans();
+    final wallets = await engine.db.query('wallets');
+    final colorOf = {
+      for (final w in wallets) w['code'] as String: Color(w['color'] as int)
+    };
+    final list = <Pocket>[];
+    for (final p in plans) {
+      list.add(Pocket(
+        plan: p,
+        period: await engine.openPeriod(p.id),
+        balance: balances[p.walletCode] ?? 0,
+        meta: WalletMeta(
+            p.walletCode,
+            p.displayName,
+            colorOf[p.walletCode] ?? WalletMeta.allowance.color,
+            WalletMeta.iconForPlanType(p.type)),
+      ));
+    }
+    final active = {for (final p in list) p.code};
+    WalletMeta.register([
+      for (final p in list) p.meta
+    ], {
+      for (final w in wallets)
+        if (isPocket(w['code'] as String) && !active.contains(w['code']))
+          w['code'] as String: WalletMeta(w['code'] as String,
+              w['name'] as String, Color(w['color'] as int), Icons.event_busy),
+    });
+    pockets.assignAll(list);
+    // Hanya bila >1 jatah: dengan satu jatah, "dari jatah" sudah cukup.
+    LocalParser.pocketNames = list.length < 2
+        ? const {}
+        : {for (final p in list) p.name.toLowerCase(): p.code};
+    allowance.value = list.fold(0, (a, p) => a + p.balance);
+    plan.value = list.isEmpty ? null : list.first.plan;
+    period.value = list.isEmpty ? null : list.first.period;
+  }
 
   @override
   void onInit() {
@@ -85,11 +163,8 @@ class CoreController extends GetxController with WidgetsBindingObserver {
       }
       final b = await engine.balances();
       main.value = b['main'] ?? 0;
-      allowance.value = b['allowance'] ?? 0;
       savings.value = b['savings'] ?? 0;
-      plan.value = await engine.activePlan();
-      period.value =
-          plan.value == null ? null : await engine.openPeriod(plan.value!.id);
+      await _loadPockets(b);
       categories.assignAll(await repo.categories());
       hasPending.value = await engine.hasPendingPlan();
       nowTick.value = DateTime.now();

@@ -97,6 +97,25 @@ class HistoryController extends GetxController {
     load(reset: true);
   }
 
+  /// Filter ke satu jatah. Satu jatah → langsung; lebih → pilih dulu.
+  Future<void> pickPocketTab() async {
+    final pockets = core.pockets;
+    if (pockets.isEmpty) return;
+    if (pockets.length == 1) {
+      tab.value = pockets.first.code;
+      return;
+    }
+    final r = await showChoiceSheet<String>(
+      title: 'Riwayat jatah',
+      selected: isPocket(tab.value) ? tab.value : '',
+      options: [
+        for (final p in pockets)
+          ChoiceOption(p.code, p.name, 'Sisa ${Money.fmt(p.balance)}'),
+      ],
+    );
+    if (r != null) tab.value = r;
+  }
+
   void setQuery(String v) {
     if (searchCtrl.text != v) searchCtrl.text = v;
     q.value = v;
@@ -237,12 +256,16 @@ class HistoryPage extends StatelessWidget {
                 const SizedBox(height: 12),
 
                 // ── Filter dompet ──
+                // Segmen "Jatah" = jatah terpilih; bila >1 jatah, tap → pilih jatahnya.
                 SegmentedPicker<String>(
-                  value: h.tab.value,
-                  onChanged: (v) => h.tab.value = v,
-                  labels: const {
+                  value: isPocket(h.tab.value) ? 'pocket' : h.tab.value,
+                  onChanged: (v) =>
+                      v == 'pocket' ? h.pickPocketTab() : h.tab.value = v,
+                  labels: {
                     'all': 'Semua',
-                    'allowance': 'Jatah',
+                    'pocket': isPocket(h.tab.value) && h.core.pockets.length > 1
+                        ? WalletMeta.of(h.tab.value).name
+                        : 'Jatah',
                     'savings': 'Tabungan',
                     'main': 'Utama',
                   },
