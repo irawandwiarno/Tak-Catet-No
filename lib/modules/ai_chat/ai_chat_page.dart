@@ -1442,107 +1442,233 @@ class DraftCard extends StatelessWidget {
         }
       }
 
-      return Container(
-        margin: const EdgeInsets.only(bottom: 8, top: 2),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-            color: c.surface,
-            border: Border.all(color: st == 'saved' ? c.success : c.border),
-            borderRadius: BorderRadius.circular(16)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Text(
-                d.action == 'delete'
-                    ? 'Batalkan transaksi'
-                    : (d.action == 'edit'
-                        ? 'Ubah pengeluaran'
-                        : (d.kind == 'expense'
-                            ? 'Pengeluaran'
-                            : (d.kind == 'income' ? 'Pemasukan' : 'Transfer'))),
-                style: TextStyle(fontSize: 12, color: c.textSecondary)),
-            const Spacer(),
-            const TagBadge('dari AI/draft'),
-          ]),
-          MoneyText(d.amount,
-              style:
-                  const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
-          if (d.kind == 'transfer' && d.action != 'delete')
-            Text(
-                '${WalletMeta.of(d.from!).name} → ${WalletMeta.of(d.to!).name}',
-                style: TextStyle(color: c.textSecondary, fontSize: 13))
-          else if (cat != null)
-            Text('${cat['name']} · ${fmtDate(d.date)}',
-                style: TextStyle(color: c.textSecondary, fontSize: 13))
-          else
-            Text(fmtDate(d.date),
-                style: TextStyle(color: c.textSecondary, fontSize: 13)),
-          if (d.note.isNotEmpty)
-            Text(d.note, style: TextStyle(color: c.textMuted, fontSize: 13)),
-          if (pocket != null && core.pockets.length > 1)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: st == 'pending' ? changePocket : null,
-                child: Row(mainAxisSize: MainAxisSize.min, children: [
-                  Icon(pocket.meta.icon, size: 15, color: pocket.meta.color),
+      final dark = Theme.of(context).brightness == Brightness.dark;
+      final danger = d.action == 'delete';
+      final title = danger
+          ? 'Batalkan transaksi'
+          : (d.action == 'edit'
+              ? 'Ubah ${d.kind == 'income' ? 'pemasukan' : (d.kind == 'transfer' ? 'transfer' : 'pengeluaran')}'
+              : (d.kind == 'expense'
+                  ? 'Pengeluaran'
+                  : (d.kind == 'income' ? 'Pemasukan' : 'Transfer')));
+      final IconData icon;
+      final Color tint;
+      if (danger) {
+        icon = Icons.undo_rounded;
+        tint = c.danger;
+      } else if (d.kind == 'transfer') {
+        icon = Icons.swap_horiz_rounded;
+        tint = WalletMeta.main.color;
+      } else if (d.kind == 'income') {
+        icon = Icons.south_west_rounded;
+        tint = c.success;
+      } else if (cat != null) {
+        icon = iconFor(cat['icon'] as String);
+        tint = Color(cat['color'] as int);
+      } else {
+        icon = Icons.receipt_long_rounded;
+        tint = c.accent;
+      }
+      final meta = [
+        if (d.kind == 'transfer' && !danger)
+          '${WalletMeta.of(d.from!).name} → ${WalletMeta.of(d.to!).name}'
+        else if (cat != null)
+          cat['name'] as String,
+        fmtShort(d.date),
+      ].join(' · ');
+      final done = st != 'pending' && st != 'saving';
+
+      // Tombol sekunder ringkas: teks satu baris, tidak pernah terlipat.
+      Widget ghost(String label, VoidCallback onTap) => TextButton(
+            onPressed: st == 'saving' ? null : onTap,
+            style: TextButton.styleFrom(
+              foregroundColor: c.textSecondary,
+              minimumSize: const Size(0, 42),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            ),
+            child: Text(label,
+                maxLines: 1,
+                softWrap: false,
+                style:
+                    const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+          );
+
+      return AnimatedOpacity(
+        duration: const Duration(milliseconds: 200),
+        opacity: done && st != 'saved' ? .6 : 1,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8, top: 4),
+          padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+          constraints: const BoxConstraints(maxWidth: 420),
+          decoration: BoxDecoration(
+              color: c.surface,
+              border: Border.all(
+                  color: st == 'saved'
+                      ? c.success.withValues(alpha: .5)
+                      : c.border),
+              borderRadius: BorderRadius.circular(20)),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            // ── Header: ikon, jenis, penanda AI ──
+            Row(children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                    color: tint.withValues(alpha: .14),
+                    borderRadius: BorderRadius.circular(10)),
+                child: Icon(icon, size: 18, color: tint),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary)),
+              ),
+              Icon(Icons.auto_awesome_rounded, size: 14, color: c.accent),
+              const SizedBox(width: 4),
+              Text('Draft AI',
+                  style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.accent)),
+            ]),
+            const SizedBox(height: 10),
+
+            // ── Nominal & keterangan ──
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: MoneyText(d.amount,
+                  style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -.5,
+                      color: danger ? c.danger : c.textPrimary)),
+            ),
+            const SizedBox(height: 2),
+            Text(meta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: c.textMuted, fontSize: 13)),
+            if (d.note.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(d.note,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: c.textSecondary, fontSize: 13)),
+              ),
+            if (pocket != null && core.pockets.length > 1)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Material(
+                  color: pocket.meta.color.withValues(alpha: .10),
+                  borderRadius: BorderRadius.circular(16),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(16),
+                    onTap: st == 'pending' ? changePocket : null,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                      child: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(pocket.meta.icon,
+                            size: 14, color: pocket.meta.color),
+                        const SizedBox(width: 6),
+                        Text(pocket.name,
+                            style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary)),
+                        if (st == 'pending')
+                          Icon(Icons.keyboard_arrow_down_rounded,
+                              size: 18, color: c.textMuted)
+                        else
+                          const SizedBox(width: 4),
+                      ]),
+                    ),
+                  ),
+                ),
+              ),
+            if (d.action == 'edit')
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('Dana lama dikoreksi ke dompet asal.',
+                    style: TextStyle(color: c.textMuted, fontSize: 12.5)),
+              ),
+            if (parts.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              AllocationBreakdown(parts),
+            ],
+            const SizedBox(height: 10),
+
+            // ── Aksi / status ──
+            if (!done)
+              Row(children: [
+                ghost('Batal', () => chat.cancel(d)),
+                if (d.action == 'create' && d.kind == 'expense')
+                  ghost('Ubah', () => chat.edit(d)),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: st == 'saving' ? null : () => chat.confirm(d),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(42),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      backgroundColor: danger ? c.danger : c.accent,
+                      foregroundColor: danger || !dark
+                          ? Colors.white
+                          : const Color(0xFF0B0F14),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                    child: Text(
+                        st == 'saving'
+                            ? 'Menyimpan…'
+                            : (danger
+                                ? 'Hapus & kembalikan'
+                                : (d.action == 'edit'
+                                    ? 'Simpan perubahan'
+                                    : 'Konfirmasi')),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 14, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+              ])
+            else
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(children: [
+                  Icon(
+                      st == 'saved'
+                          ? Icons.check_circle_rounded
+                          : (st == 'edited'
+                              ? Icons.edit_note_rounded
+                              : Icons.cancel_outlined),
+                      size: 16,
+                      color: st == 'saved' ? c.success : c.textMuted),
                   const SizedBox(width: 6),
-                  Text('Jatah: ${pocket.name}',
+                  Text(
+                      st == 'saved'
+                          ? 'Tersimpan'
+                          : (st == 'edited'
+                              ? 'Dilanjutkan di form'
+                              : 'Dibatalkan'),
                       style: TextStyle(
                           fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                          color: c.textSecondary)),
-                  if (st == 'pending')
-                    Icon(Icons.keyboard_arrow_down_rounded,
-                        size: 18, color: c.textMuted),
+                          color: st == 'saved' ? c.success : c.textMuted,
+                          fontWeight: FontWeight.w600)),
                 ]),
               ),
-            ),
-          if (d.action == 'edit')
-            Text('Dana lama akan dikoreksi ke dompet asal.',
-                style: TextStyle(color: c.textMuted, fontSize: 13)),
-          if (parts.isNotEmpty) AllocationBreakdown(parts),
-          const SizedBox(height: 8),
-          if (st == 'pending' || st == 'saving')
-            Row(children: [
-              Expanded(
-                  flex: 2,
-                  child: ElevatedButton(
-                      onPressed: st == 'saving' ? null : () => chat.confirm(d),
-                      style: ElevatedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(40)),
-                      child: Text(st == 'saving'
-                          ? 'Menyimpan…'
-                          : (d.action == 'delete'
-                              ? 'Hapus & kembalikan'
-                              : (d.action == 'edit'
-                                  ? 'Simpan perubahan'
-                                  : 'Konfirmasi'))))),
-              if (d.action == 'create') const SizedBox(width: 8),
-              if (d.action == 'create')
-                Expanded(
-                    child: OutlinedButton(
-                        onPressed: () => chat.edit(d),
-                        style: OutlinedButton.styleFrom(
-                            minimumSize: const Size.fromHeight(40)),
-                        child: const Text('Ubah'))),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: OutlinedButton(
-                      onPressed: () => chat.cancel(d),
-                      style: OutlinedButton.styleFrom(
-                          minimumSize: const Size.fromHeight(40)),
-                      child: const Text('Batal'))),
-            ])
-          else
-            Text(
-                st == 'saved'
-                    ? '✅ Tersimpan'
-                    : (st == 'edited' ? 'Dilanjutkan di form' : 'Dibatalkan'),
-                style: TextStyle(
-                    color: st == 'saved' ? c.success : c.textMuted,
-                    fontWeight: FontWeight.w600)),
-        ]),
+          ]),
+        ),
       );
     });
   }
