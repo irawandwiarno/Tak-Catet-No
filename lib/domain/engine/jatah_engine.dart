@@ -60,11 +60,47 @@ class JatahEngine {
   Future<int> _bal(DatabaseExecutor ex, String code) async =>
       (await balances(ex))[code] ?? 0;
 
+  /// Semua plan aktif (satu per dompet jatah), urut jatah tertua dulu.
+  Future<List<BudgetPlan>> activePlans([DatabaseExecutor? ex]) async {
+    final r = await (ex ?? db).rawQuery(
+        'SELECT p.* FROM budget_plans p JOIN wallets w ON w.code = p.wallet_code '
+        // allowance < allowance_2 < allowance_10 (urut dibuat).
+        'WHERE p.is_active = 1 ORDER BY w.sort, LENGTH(w.code), w.code');
+    return [for (final m in r) BudgetPlan.fromMap(m)];
+  }
+
+  /// Plan jatah pertama. Aturan bersama (batas hari, overdraft, dst.)
+  /// sama di semua plan, jadi plan ini dipakai sebagai acuannya.
   Future<BudgetPlan?> activePlan([DatabaseExecutor? ex]) async {
-    final r =
-        await (ex ?? db).query('budget_plans', where: 'is_active=1', limit: 1);
+    final all = await activePlans(ex);
+    return all.isEmpty ? null : all.first;
+  }
+
+  Future<BudgetPlan?> planForWallet(String code, [DatabaseExecutor? ex]) async {
+    final r = await (ex ?? db).query('budget_plans',
+        where: 'is_active=1 AND wallet_code=?', whereArgs: [code], limit: 1);
     return r.isEmpty ? null : BudgetPlan.fromMap(r.first);
   }
+
+  Future<BudgetPlan?> _planById(DatabaseExecutor ex, String id) async {
+    final r = await ex.query('budget_plans', where: 'id=?', whereArgs: [id]);
+    return r.isEmpty ? null : BudgetPlan.fromMap(r.first);
+  }
+
+  /// Jatah default untuk sebuah kategori (null bila tidak diatur / tidak aktif).
+  Future<String?> pocketForCategory(String? categoryId,
+      [DatabaseExecutor? ex]) async {
+    if (categoryId == null) return null;
+    final r = await (ex ?? db).query('categories',
+        columns: ['default_wallet'], where: 'id=?', whereArgs: [categoryId]);
+    final code = r.isEmpty ? null : r.first['default_wallet'] as String?;
+    if (code == null) return null;
+    return await planForWallet(code, ex) == null ? null : code;
+  }
+
+  Future<void> setCategoryPocket(String categoryId, String? pocket) =>
+      db.update('categories', {'default_wallet': pocket, 'updated_at': _nowMs},
+          where: 'id=?', whereArgs: [categoryId]);
 
   Future<Period?> openPeriod(String planId, [DatabaseExecutor? ex]) async {
     final r = await (ex ?? db).query('periods',
@@ -84,9 +120,8 @@ class JatahEngine {
         final n = now();
         final eff = effectiveDate(n, plan.boundaryHour);
         final anchor = plan.anchorDate ?? eff;
-        final planId = await _insertPlan(txn, plan,
-            version: 1, active: true, anchor: anchor);
-        await setSetting('active_plan_id', planId, ex: txn);
+        await _insertPlan(txn, plan,
+            version: 1, active: true, anchor: anchor, walletCode: 'allowance');
         if (capital > 0) {
           final id = await _insertTx(txn,
               type: 'income',
@@ -116,12 +151,15 @@ class JatahEngine {
   Future<String> _insertPlan(DatabaseExecutor txn, PlanInput p,
       {required int version,
       required bool active,
-      required DateTime anchor}) async {
+      required DateTime anchor,
+      required String walletCode}) async {
     final id = _id();
     final n = now();
     await txn.insert('budget_plans', {
       'id': id,
       'version': version,
+      'wallet_code': walletCode,
+      'name': (p.name?.trim().isEmpty ?? true) ? null : p.name!.trim(),
       'type': p.type,
       'amount': p.amount,
       'custom_days': p.customDays,
@@ -155,8 +193,8 @@ class JatahEngine {
 
   Future<RolloverReport> _ensureUpToNow(DatabaseExecutor txn) async {
     final report = RolloverReport();
-    var plan = await activePlan(txn);
-    if (plan == null) return report;
+    final plans = await activePlans(txn);
+    if (plans.isEmpty) return report;
     final nowDt = now();
     final last =
         int.tryParse(await getSetting('last_rollover_at', ex: txn) ?? '0') ?? 0;
@@ -164,17 +202,42 @@ class JatahEngine {
       report.blocked = true;
       return report;
     }
-    final eff = effectiveDate(nowDt, plan.boundaryHour);
-    var open = await openPeriod(plan.id, txn);
-    if (open == null) {
-      open =
-          (await _openPeriod(txn, plan, PeriodCalc.containing(plan, eff))).$1;
+    // Tiap jatah bergulir sesuai jadwalnya sendiri.
+    for (final p in plans) {
+      await _rollPlan(txn, p, effectiveDate(nowDt, p.boundaryHour), report);
     }
+    await setSetting('last_rollover_at', _nowMs.toString(), ex: txn);
+    if (!report.isEmpty) {
+      await txn.insert('job_log', {
+        'id': _id(),
+        'job_type': report.steps.length > 1 ? 'catchup' : 'rollover',
+        'ref_key': null,
+        'status': 'success',
+        'ran_at': _nowMs,
+        'detail_json': jsonEncode({
+          'periods': report.steps.length,
+          'skipped': report.skipped,
+          'swept': report.totalSwept,
+          'refilled': report.totalRefilled,
+        }),
+      });
+    }
+    return report;
+  }
+
+  /// Tutup/buka periode satu jatah sampai periode yang memuat [eff].
+  Future<void> _rollPlan(DatabaseExecutor txn, BudgetPlan startPlan,
+      DateTime eff, RolloverReport report) async {
+    var plan = startPlan;
+    var open = await openPeriod(plan.id, txn);
+    open ??=
+        (await _openPeriod(txn, plan, PeriodCalc.containing(plan, eff))).$1;
     var guard = 0;
     while (!eff.isBefore(open!.endDate)) {
-      if (++guard > 3650)
+      if (++guard > 3650) {
         throw EngineException('Catch-up terlalu panjang. Atur ulang jatah.');
-      var next = PeriodCalc.containing(plan!, open.endDate);
+      }
+      var next = PeriodCalc.containing(plan, open.endDate);
       if (next.start.isBefore(open.endDate))
         next = next.withStart(open.endDate);
       final closed = open;
@@ -206,23 +269,6 @@ class JatahEngine {
       report.steps.add(_step(plan, closed, swept, o));
       open = o.$1;
     }
-    await setSetting('last_rollover_at', _nowMs.toString(), ex: txn);
-    if (!report.isEmpty) {
-      await txn.insert('job_log', {
-        'id': _id(),
-        'job_type': report.steps.length > 1 ? 'catchup' : 'rollover',
-        'ref_key': null,
-        'status': 'success',
-        'ran_at': _nowMs,
-        'detail_json': jsonEncode({
-          'periods': report.steps.length,
-          'skipped': report.skipped,
-          'swept': report.totalSwept,
-          'refilled': report.totalRefilled,
-        }),
-      });
-    }
-    return report;
   }
 
   RolloverStep _step(
@@ -234,21 +280,22 @@ class JatahEngine {
           refilled: o.$2,
           shortfall: math.max(0, plan.amount - o.$2));
 
+  static String _pendingKey(String walletCode) => 'pending_plan_id:$walletCode';
+
+  /// Ganti ke plan terjadwal milik dompet jatah yang sama (bila ada).
   Future<BudgetPlan?> _switchPendingPlan(
       DatabaseExecutor txn, BudgetPlan old) async {
-    final pid = await getSetting('pending_plan_id', ex: txn);
+    final key = _pendingKey(old.walletCode);
+    final pid = await getSetting(key, ex: txn);
     if (pid == null || pid.isEmpty) return null;
-    final r = await txn.query('budget_plans', where: 'id=?', whereArgs: [pid]);
-    if (r.isEmpty) return null;
+    final next = await _planById(txn, pid);
+    if (next == null) return null;
     await txn.update('budget_plans', {'is_active': 0, 'end_at': _nowMs},
         where: 'id=?', whereArgs: [old.id]);
     await txn.update('budget_plans', {'is_active': 1},
         where: 'id=?', whereArgs: [pid]);
-    await setSetting('active_plan_id', pid, ex: txn);
-    await setSetting('pending_plan_id', '', ex: txn);
-    return BudgetPlan.fromMap(
-        (await txn.query('budget_plans', where: 'id=?', whereArgs: [pid]))
-            .first);
+    await setSetting(key, '', ex: txn);
+    return (await _planById(txn, pid))!;
   }
 
   Future<Period> _insertPeriod(DatabaseExecutor txn, BudgetPlan plan,
@@ -290,7 +337,7 @@ class JatahEngine {
     if (refill > 0) {
       await _moveFunds(txn,
           from: 'main',
-          to: 'allowance',
+          to: plan.walletCode,
           amount: refill,
           type: 'rollover_refill',
           outRole: 'refill_out',
@@ -298,14 +345,14 @@ class JatahEngine {
           at: at,
           localDate: ld,
           periodId: p.id,
-          note: 'Isi jatah ${fmtShort(spec.start)} dari Modal');
+          note: 'Isi ${plan.displayName} ${fmtShort(spec.start)} dari Modal');
     }
     if (plan.refillFallbackSavings && refill < plan.amount) {
       final extra = math.min(plan.amount - refill, await _bal(txn, 'savings'));
       if (extra > 0) {
         await _moveFunds(txn,
             from: 'savings',
-            to: 'allowance',
+            to: plan.walletCode,
             amount: extra,
             type: 'rollover_refill',
             outRole: 'refill_fallback',
@@ -313,7 +360,8 @@ class JatahEngine {
             at: at,
             localDate: ld,
             periodId: p.id,
-            note: 'Isi jatah ${fmtShort(spec.start)} dari Tabungan');
+            note:
+                'Isi ${plan.displayName} ${fmtShort(spec.start)} dari Tabungan');
         refill += extra;
       }
     }
@@ -325,14 +373,15 @@ class JatahEngine {
   /// Sweep sesuai leftover_policy (BR-15..BR-17). Return nominal sisa.
   Future<int> _closePeriod(
       DatabaseExecutor txn, BudgetPlan plan, Period p) async {
-    final leftover = await _bal(txn, 'allowance');
+    final w = plan.walletCode;
+    final leftover = await _bal(txn, w);
     var swept = 0;
     final at = _at(p.endDate, plan.boundaryHour);
     final ld = ymd(p.endDate);
     if (leftover > 0) {
       if (plan.leftoverPolicy == 'to_savings') {
         await _moveFunds(txn,
-            from: 'allowance',
+            from: w,
             to: 'savings',
             amount: leftover,
             type: 'rollover_sweep',
@@ -341,23 +390,23 @@ class JatahEngine {
             at: at,
             localDate: ld,
             periodId: p.id,
-            note: 'Sisa jatah ${fmtShort(p.startDate)}');
+            note: 'Sisa ${plan.displayName} ${fmtShort(p.startDate)}');
         swept = leftover;
       } else if (plan.leftoverPolicy == 'burn') {
         final id = await _insertTx(txn,
             type: 'adjustment',
             amount: leftover,
-            note: 'Sisa jatah hangus',
+            note: 'Sisa ${plan.displayName} hangus',
             source: 'auto',
             at: at,
             localDate: ld,
             periodId: p.id,
             isCorrection: true,
             fundingMode: 'single',
-            targetWallet: 'allowance');
+            targetWallet: w);
         await _entry(txn,
             txId: id,
-            wallet: 'allowance',
+            wallet: w,
             dir: 'out',
             amount: leftover,
             role: 'adjust_out',
@@ -365,7 +414,7 @@ class JatahEngine {
             at: at,
             localDate: ld,
             periodId: p.id,
-            note: 'Sisa jatah hangus');
+            note: 'Sisa ${plan.displayName} hangus');
       }
     }
     await txn.update('periods',
@@ -500,10 +549,20 @@ class JatahEngine {
     return id;
   }
 
+  /// [_recompute] untuk periode mana pun: plan dicari dari periodenya.
+  Future<void> _recomputePeriod(DatabaseExecutor txn, String? periodId) async {
+    if (periodId == null) return;
+    final p = await _periodById(txn, periodId);
+    final plan = p == null ? null : await _planById(txn, p.planId);
+    if (plan != null) await _recompute(txn, periodId, plan);
+  }
+
   /// Hitung ulang agregat periode dari ledger (BR-33).
+  /// [plan] = plan pemilik periode; dompetnya = dompet jatah periode itu.
   Future<void> _recompute(
       DatabaseExecutor txn, String? periodId, BudgetPlan plan) async {
     if (periodId == null) return;
+    final pocket = plan.walletCode;
     final direct = plan.countDirectExpense
         ? ''
         : " AND NOT (funding_mode='single' AND target_wallet IN ('main','savings'))";
@@ -519,15 +578,15 @@ class JatahEngine {
     var fromAllow = 0, covS = 0, covM = 0;
     for (final r in rows) {
       final a = r['a'] as int;
-      if (r['w'] == 'allowance') fromAllow += a;
+      if (r['w'] == pocket) fromAllow += a;
       if (r['r'] == 'overflow_savings') covS += a;
       if (r['r'] == 'overflow_main') covM += a;
     }
     final topup = Sqflite.firstIntValue(await txn.rawQuery(
             "SELECT COALESCE(SUM(e.amount),0) FROM wallet_entries e JOIN transactions t ON t.id=e.tx_id "
-            "WHERE e.wallet_id='allowance' AND e.direction='in' AND e.period_id=? AND t.status='posted' "
+            "WHERE e.wallet_id=? AND e.direction='in' AND e.period_id=? AND t.status='posted' "
             "AND t.type IN ('income','transfer','adjustment')",
-            [periodId])) ??
+            [pocket, periodId])) ??
         0;
     await txn.update(
         'periods',
@@ -551,8 +610,8 @@ class JatahEngine {
     if (report.blocked)
       throw EngineException(
           'Waktu perangkat berubah. Konfirmasi dulu di Beranda.');
-    final plan = await activePlan(txn);
-    if (plan == null) throw EngineException('Belum ada pengaturan jatah.');
+    final plans = await activePlans(txn);
+    if (plans.isEmpty) throw EngineException('Belum ada pengaturan jatah.');
     if (d.idempotencyKey != null) {
       final ex = await txn.query('transactions',
           columns: ['id'],
@@ -562,6 +621,16 @@ class JatahEngine {
     }
     if (d.amount < 1 || d.amount > Money.max)
       throw EngineException('Nominal tidak valid.');
+    final single = d.mode == 'single';
+
+    // Jatah yang dibebani: eksplisit → dompet single (bila jatah) →
+    // default kategori → jatah pertama.
+    var pocket = d.pocket;
+    if (single && isPocket(d.walletCode)) pocket = d.walletCode;
+    pocket ??= await pocketForCategory(d.categoryId, txn);
+    final plan = plans.firstWhere((p) => p.walletCode == pocket,
+        orElse: () => plans.first);
+
     final today = effectiveDate(now(), plan.boundaryHour);
     final eff = effectiveDate(d.occurredAt, plan.boundaryHour);
     if (eff.isAfter(today))
@@ -573,20 +642,20 @@ class JatahEngine {
     var periodId = open?.id;
     if (eff != today) {
       final pr = await txn.query('periods',
-          where:
-              "local_start_date<=? AND local_end_date>? AND status!='skipped'",
-          whereArgs: [ymd(eff), ymd(eff)],
+          where: 'plan_id IN (SELECT id FROM budget_plans WHERE wallet_code=?) '
+              "AND local_start_date<=? AND local_end_date>? AND status!='skipped'",
+          whereArgs: [plan.walletCode, ymd(eff), ymd(eff)],
           orderBy: 'local_start_date DESC',
           limit: 1);
       if (pr.isNotEmpty) periodId = pr.first['id'] as String;
     }
-    final single = d.mode == 'single';
+    // Auto: jatah ini → Tabungan → Utama. Jatah lain tidak disentuh.
     final alloc = allocate(
         amount: d.amount,
         single: single,
         targetWallet: d.walletCode,
         balances: await balances(txn),
-        order: plan.overflowOrder,
+        order: plan.fundingOrder,
         allowMainOverdraft: plan.allowMainOverdraft);
     if (alloc.isShortage) return PostResult.shortage(alloc.shortage);
 
@@ -618,8 +687,23 @@ class JatahEngine {
           note: d.note,
           allowNegative: plan.allowMainOverdraft);
     }
-    await _recompute(txn, periodId, plan);
+    await _recomputePeriod(txn, periodId);
     return PostResult.ok(txId, legs: alloc.legs, rollover: report);
+  }
+
+  /// Periode berjalan untuk transaksi yang menyentuh [wallets] (urut
+  /// prioritas, mis. [tujuan, asal]): milik jatah pertama di daftar itu;
+  /// bila tak ada jatah tersentuh, milik jatah pertama.
+  Future<Period?> _openPeriodFor(
+      DatabaseExecutor txn, List<String> wallets) async {
+    final plans = await activePlans(txn);
+    if (plans.isEmpty) return null;
+    for (final w in wallets) {
+      for (final p in plans) {
+        if (p.walletCode == w) return openPeriod(p.id, txn);
+      }
+    }
+    return openPeriod(plans.first.id, txn);
   }
 
   // ───────────────────────── tambah / kurang / transfer ─────────────────────────
@@ -657,7 +741,7 @@ class JatahEngine {
     }
     final at = atIn ?? now();
     final ld = ymd(effectiveDate(at, plan.boundaryHour));
-    final open = await openPeriod(plan.id, txn);
+    final open = await _openPeriodFor(txn, [wallet]);
     final id = await _insertTx(txn,
         type: correction ? 'adjustment' : 'income',
         amount: amount,
@@ -682,7 +766,7 @@ class JatahEngine {
         localDate: ld,
         periodId: open?.id,
         note: note);
-    await _recompute(txn, open?.id, plan);
+    await _recomputePeriod(txn, open?.id);
     return PostResult.ok(id, rollover: report);
   }
 
@@ -722,7 +806,7 @@ class JatahEngine {
         return PostResult.shortage(amount - bal);
       final a = at ?? now();
       final ld = ymd(effectiveDate(a, plan.boundaryHour));
-      final open = await openPeriod(plan.id, txn);
+      final open = await _openPeriodFor(txn, [wallet]);
       final id = await _insertTx(txn,
           type: 'adjustment',
           amount: amount,
@@ -794,7 +878,8 @@ class JatahEngine {
     }
     final a = at ?? now();
     final ld = ymd(effectiveDate(a, plan.boundaryHour));
-    final open = await openPeriod(plan.id, txn);
+    // Top-up dihitung pada periode jatah tujuan.
+    final open = await _openPeriodFor(txn, [to, from]);
     final id = await _moveFunds(txn,
         from: from,
         to: to,
@@ -812,7 +897,7 @@ class JatahEngine {
       await txn.update('transactions', {'idempotency_key': idem},
           where: 'id=?', whereArgs: [id]);
     }
-    await _recompute(txn, open?.id, plan);
+    await _recomputePeriod(txn, open?.id);
     return PostResult.ok(id, rollover: report);
   }
 
@@ -908,7 +993,13 @@ class JatahEngine {
       throw EngineException('Pembatalan tidak bisa dibatalkan lagi.');
     final entries = await txn.query('wallet_entries',
         where: 'tx_id=?', whereArgs: [txId], orderBy: 'seq');
-    final open = await openPeriod(plan.id, txn);
+    final open = await _openPeriodFor(
+        txn, [for (final e in entries) e['wallet_id'] as String]);
+    // Periode berjalan tiap jatah aktif (untuk aturan refund di bawah).
+    final openByPocket = <String, String?>{
+      for (final p in await activePlans(txn))
+        p.walletCode: (await openPeriod(p.id, txn))?.id,
+    };
     final n = now();
     final ld = ymd(effectiveDate(n, plan.boundaryHour));
     final newId = await _insertTx(txn,
@@ -927,10 +1018,12 @@ class JatahEngine {
       var wallet = e['wallet_id'] as String;
       var role = 'refund';
       final ep = e['period_id'] as String?;
-      if (wallet == 'allowance' &&
+      // Dana kembali ke jatah asal hanya bila periodenya masih berjalan
+      // dan jatahnya masih aktif; selain itu ke Tabungan.
+      if (isPocket(wallet) &&
           dir == 'in' &&
           ep != null &&
-          ep != open?.id) {
+          (!openByPocket.containsKey(wallet) || ep != openByPocket[wallet])) {
         wallet = 'savings';
         role = 'refund_closed_period';
       }
@@ -949,50 +1042,224 @@ class JatahEngine {
     }
     await txn.update('transactions', {'status': 'voided', 'updated_at': _nowMs},
         where: 'id=?', whereArgs: [txId]);
-    await _recompute(txn, t['period_id'] as String?, plan);
-    await _recompute(txn, open?.id, plan);
+    await _recomputePeriod(txn, t['period_id'] as String?);
+    await _recomputePeriod(txn, open?.id);
     return PostResult.ok(newId, rollover: report);
   }
 
   // ───────────────────────── ganti plan (M08) ─────────────────────────
-  Future<void> changePlan(PlanInput input, {required bool startNow}) =>
+  /// Ubah satu jatah ([walletCode]). startNow=false → berlaku periode berikutnya.
+  Future<void> changePlan(PlanInput input,
+          {required bool startNow, String walletCode = 'allowance'}) =>
       db.transaction((txn) async {
         await _ensureUpToNow(txn);
-        final old = (await activePlan(txn))!;
+        final old = await planForWallet(walletCode, txn);
+        if (old == null) throw EngineException('Jatah tidak ditemukan.');
         final open = (await openPeriod(old.id, txn))!;
         final eff = effectiveDate(now(), old.boundaryHour);
         if (!startNow) {
           final id = await _insertPlan(txn, input,
-              version: old.version + 1, active: false, anchor: open.endDate);
-          await setSetting('pending_plan_id', id, ex: txn);
+              version: old.version + 1,
+              active: false,
+              anchor: open.endDate,
+              walletCode: walletCode);
+          await setSetting(_pendingKey(walletCode), id, ex: txn);
           return;
         }
         final anchor = input.anchorDate ?? eff;
         final newId = await _insertPlan(txn, input,
-            version: old.version + 1, active: false, anchor: anchor);
-        await txn.update(
-            'periods',
-            {
-              'local_end_date': ymd(eff),
-              'end_at': _at(eff, old.boundaryHour).millisecondsSinceEpoch
-            },
-            where: 'id=?',
-            whereArgs: [open.id]);
+            version: old.version + 1,
+            active: false,
+            anchor: anchor,
+            walletCode: walletCode);
+        await _endPeriodToday(txn, old, open, eff);
         await _closePeriod(txn, old, (await _periodById(txn, open.id))!);
         await txn.update('budget_plans', {'is_active': 0, 'end_at': _nowMs},
             where: 'id=?', whereArgs: [old.id]);
         await txn.update('budget_plans', {'is_active': 1},
             where: 'id=?', whereArgs: [newId]);
-        await setSetting('active_plan_id', newId, ex: txn);
-        await setSetting('pending_plan_id', '', ex: txn);
-        final np = (await activePlan(txn))!;
+        await setSetting(_pendingKey(walletCode), '', ex: txn);
+        final np = (await _planById(txn, newId))!;
         var spec = PeriodCalc.containing(np, eff);
         if (spec.start.isBefore(eff)) spec = spec.withStart(eff);
         await _openPeriod(txn, np, spec);
       });
 
-  Future<bool> hasPendingPlan() async =>
-      ((await getSetting('pending_plan_id')) ?? '').isNotEmpty;
+  /// Periode berjalan dipotong sampai hari ini (dipakai saat ganti/hapus jatah).
+  Future<void> _endPeriodToday(
+          DatabaseExecutor txn, BudgetPlan plan, Period open, DateTime eff) =>
+      txn.update(
+          'periods',
+          {
+            'local_end_date': ymd(eff),
+            'end_at': _at(eff, plan.boundaryHour).millisecondsSinceEpoch
+          },
+          where: 'id=?',
+          whereArgs: [open.id]);
+
+  Future<bool> hasPendingPlan() async {
+    final r = await db.query('app_settings',
+        where: "key LIKE 'pending_plan_id:%' AND value != ''", limit: 1);
+    return r.isNotEmpty;
+  }
+
+  /// Perubahan terjadwal untuk satu jatah (null bila tidak ada).
+  Future<BudgetPlan?> pendingPlanFor(String walletCode) async {
+    final pid = await getSetting(_pendingKey(walletCode));
+    if (pid == null || pid.isEmpty) return null;
+    return _planById(db, pid);
+  }
+
+  // ───────────────────────── multi-jatah ─────────────────────────
+  static const _pocketColors = [
+    0xFF10B981, // hijau (jatah pertama)
+    0xFF0EA5E9, // biru langit
+    0xFFF97316, // oranye
+    0xFFEC4899, // merah muda
+    0xFF8B5CF6, // ungu
+    0xFF14B8A6, // teal
+  ];
+
+  /// Tambah jatah baru: dompet + plan aktif + periode berjalan diisi sekarang.
+  /// Aturan bersama (batas hari, sisa jatah, dst.) disalin dari jatah yang ada.
+  /// Mengembalikan kode dompet jatah baru.
+  Future<String> addPocket(PlanInput input) => db.transaction((txn) async {
+        await _ensureUpToNow(txn);
+        final shared = await activePlan(txn);
+        final codes = {
+          for (final r in await txn.query('wallets', columns: ['code']))
+            r['code'] as String
+        };
+        var n = 2;
+        while (codes.contains('allowance_$n')) {
+          n++;
+        }
+        final code = 'allowance_$n';
+        final pocketCount = codes.where(isPocket).length;
+        final ms = _nowMs;
+        await txn.insert('wallets', {
+          'id': code,
+          'code': code,
+          'name': input.name?.trim().isNotEmpty == true
+              ? input.name!.trim()
+              : input.toPlan(now()).displayName,
+          'kind': 'budget',
+          'balance': 0,
+          'color': _pocketColors[pocketCount % _pocketColors.length],
+          'icon': 'calendar-check',
+          'sort': 1,
+          'is_system': 0,
+          'created_at': ms,
+          'updated_at': ms,
+        });
+        final merged = PlanInput(
+          type: input.type,
+          amount: input.amount,
+          name: input.name,
+          customDays: input.customDays,
+          anchorDay: input.anchorDay,
+          weekStartDay: input.weekStartDay,
+          boundaryHour: shared?.boundaryHour ?? input.boundaryHour,
+          leftoverPolicy: shared?.leftoverPolicy ?? input.leftoverPolicy,
+          refillFallbackSavings:
+              shared?.refillFallbackSavings ?? input.refillFallbackSavings,
+          allowMainOverdraft:
+              shared?.allowMainOverdraft ?? input.allowMainOverdraft,
+          missedPolicy: shared?.missedPolicy ?? input.missedPolicy,
+          countDirectExpense:
+              shared?.countDirectExpense ?? input.countDirectExpense,
+        );
+        final eff = effectiveDate(now(), merged.boundaryHour);
+        final id = await _insertPlan(txn, merged,
+            version: 1,
+            active: true,
+            anchor: input.anchorDate ?? eff,
+            walletCode: code);
+        final plan = (await _planById(txn, id))!;
+        var spec = PeriodCalc.containing(plan, eff);
+        if (spec.start.isBefore(eff)) spec = spec.withStart(eff);
+        await _openPeriod(txn, plan, spec);
+        return code;
+      });
+
+  /// Ganti nama jatah (tanpa membuat versi plan baru).
+  Future<void> renamePocket(String walletCode, String name) =>
+      db.transaction((txn) async {
+        final n = name.trim();
+        await txn.update('budget_plans', {'name': n.isEmpty ? null : n},
+            where: 'wallet_code=? AND end_at IS NULL', whereArgs: [walletCode]);
+        if (n.isNotEmpty) {
+          await txn.update('wallets', {'name': n, 'updated_at': _nowMs},
+              where: 'code=?', whereArgs: [walletCode]);
+        }
+      });
+
+  /// Hapus jatah: periode ditutup hari ini, sisa saldo dipindah ke Tabungan
+  /// (apa pun aturan sisa jatahnya, agar uang tidak hilang), plan dinonaktifkan,
+  /// kategori yang memakai jatah ini kembali ke default. Riwayat tetap ada.
+  Future<void> removePocket(String walletCode) => db.transaction((txn) async {
+        await _ensureUpToNow(txn);
+        final plans = await activePlans(txn);
+        if (plans.length <= 1) {
+          throw EngineException('Minimal harus ada satu jatah.');
+        }
+        final plan = plans.firstWhere((p) => p.walletCode == walletCode,
+            orElse: () => throw EngineException('Jatah tidak ditemukan.'));
+        final eff = effectiveDate(now(), plan.boundaryHour);
+        final open = await openPeriod(plan.id, txn);
+        final bal = await _bal(txn, walletCode);
+        if (open != null) await _endPeriodToday(txn, plan, open, eff);
+        if (bal > 0) {
+          await _moveFunds(txn,
+              from: walletCode,
+              to: 'savings',
+              amount: bal,
+              type: 'rollover_sweep',
+              outRole: 'sweep_out',
+              inRole: 'sweep_in',
+              at: now(),
+              localDate: ymd(eff),
+              periodId: open?.id,
+              note: 'Jatah ${plan.displayName} dihapus');
+        }
+        if (open != null) {
+          await txn.update(
+              'periods',
+              {
+                'status': 'closed',
+                'swept_amount': math.max(0, bal),
+                'closed_at': _nowMs
+              },
+              where: 'id=?',
+              whereArgs: [open.id]);
+        }
+        await txn.update('budget_plans', {'is_active': 0, 'end_at': _nowMs},
+            where: 'wallet_code=? AND end_at IS NULL', whereArgs: [walletCode]);
+        await setSetting(_pendingKey(walletCode), '', ex: txn);
+        await txn.update('categories', {'default_wallet': null},
+            where: 'default_wallet=?', whereArgs: [walletCode]);
+      });
+
+  /// Aturan bersama untuk semua jatah (aktif & terjadwal).
+  Future<void> updateSharedRules({
+    required int boundaryHour,
+    required String leftoverPolicy,
+    required bool refillFallbackSavings,
+    required bool allowMainOverdraft,
+    required String missedPolicy,
+    required bool countDirectExpense,
+  }) =>
+      db.update(
+          'budget_plans',
+          {
+            'day_boundary_hour': boundaryHour,
+            'leftover_policy': leftoverPolicy,
+            'refill_fallback_savings': refillFallbackSavings ? 1 : 0,
+            'allow_main_overdraft': allowMainOverdraft ? 1 : 0,
+            'missed_period_policy': missedPolicy,
+            'count_direct_expense': countDirectExpense ? 1 : 0,
+          },
+          where: 'end_at IS NULL');
 
   // ───────────────────────── rekonsiliasi, export, restore, reset ─────────────────────────
   Future<List<String>> reconcile({bool fix = false}) async {
@@ -1014,13 +1281,14 @@ class JatahEngine {
       }
       if (sum < 0 && code != 'main') issues.add('INV-4: $code negatif');
     }
-    final plan = await activePlan();
-    if (plan != null) {
+    for (final plan in await activePlans()) {
       final c = Sqflite.firstIntValue(await db.rawQuery(
               "SELECT COUNT(*) FROM periods WHERE plan_id=? AND status='open'",
               [plan.id])) ??
           0;
-      if (c != 1) issues.add('INV-6: periode open = $c (harus 1)');
+      if (c != 1) {
+        issues.add('INV-6: ${plan.displayName} periode open = $c (harus 1)');
+      }
     }
     final bad = Sqflite.firstIntValue(await db.rawQuery(
             "SELECT COUNT(*) FROM transactions t WHERE t.status='posted' AND "
@@ -1036,9 +1304,9 @@ class JatahEngine {
   /// Data backup mentah: metadata + baris tiap tabel. Dipakai JSON & Excel.
   Future<Map<String, Object?>> exportData() async {
     final out = <String, Object?>{
-      'schema_version': 1,
+      'schema_version': 2,
       'exported_at': now().toIso8601String(),
-      'app_version': '1.0.1',
+      'app_version': '1.1.0',
     };
     for (final t in _tables) {
       out[t] = await db.query(t, orderBy: 'rowid');
@@ -1063,9 +1331,10 @@ class JatahEngine {
   Future<void> restoreData(Map<String, dynamic> data) async {
     final v = data['schema_version'];
     if (v is! int) throw EngineException('File backup tidak valid.');
-    if (v > 1)
+    if (v > 2)
       throw EngineException(
           'Update aplikasi dulu (backup dari versi lebih baru).');
+    if (v < 2) _upgradeBackupTo2(data);
     await db.transaction((txn) async {
       for (final t in [
         'ai_messages',
@@ -1104,6 +1373,20 @@ class JatahEngine {
     }
   }
 
+  /// Backup v1 (satu jatah) → v2. Kolom baru budget_plans.wallet_code /
+  /// categories.default_wallet terisi default DB ('allowance' / null);
+  /// yang perlu diubah hanya kunci pending plan.
+  static void _upgradeBackupTo2(Map<String, dynamic> data) {
+    final settings = ((data['app_settings'] as List?) ?? const [])
+        .map((r) => Map<String, Object?>.from(r as Map))
+        .toList();
+    for (final s in settings) {
+      if (s['key'] == 'pending_plan_id') s['key'] = _pendingKey('allowance');
+    }
+    data['app_settings'] = settings;
+    data['schema_version'] = 2;
+  }
+
   Future<void> resetAll() => db.transaction((txn) async {
         for (final t in [
           'ai_messages',
@@ -1116,9 +1399,13 @@ class JatahEngine {
         ]) {
           await txn.delete(t);
         }
+        // Kembali ke satu jatah: dompet jatah tambahan dihapus.
+        await txn.delete('wallets',
+            where: "code LIKE 'allowance\\_%' ESCAPE '\\'");
         await txn.update('wallets', {'balance': 0});
+        await txn.update('categories', {'default_wallet': null});
+        await txn.delete('app_settings', where: "key LIKE 'pending_plan_id%'");
         await setSetting('onboarding_done', 'false', ex: txn);
-        await setSetting('pending_plan_id', '', ex: txn);
         await setSetting('last_rollover_at', '0', ex: txn);
       });
 }

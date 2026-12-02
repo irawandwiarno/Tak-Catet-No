@@ -33,7 +33,8 @@ void main() {
 
   group('RunwayCalc', () {
     test('daily: Utama 1.5jt / 50rb = 30 periode setelah hari ini', () {
-      final r = RunwayCalc.compute(plan('daily', 50000), DateTime(2026, 12, 2), 1500000);
+      final r = RunwayCalc.compute(
+          plan('daily', 50000), DateTime(2026, 12, 2), 1500000);
       expect(r.fullPeriods, 30);
       expect(r.remainder, 0);
       expect(r.fundedUntil, DateTime(2027, 1, 1));
@@ -41,19 +42,22 @@ void main() {
     });
     test('weekly: sisa minggu berjalan + n minggu', () {
       // 2026-12-02 = Rabu; minggu mulai Senin 2026-11-30 s/d 2026-12-06.
-      final r = RunwayCalc.compute(plan('weekly', 350000), DateTime(2026, 12, 2), 800000);
+      final r = RunwayCalc.compute(
+          plan('weekly', 350000), DateTime(2026, 12, 2), 800000);
       expect(r.fullPeriods, 2);
       expect(r.remainder, 100000);
       expect(r.fundedUntil, DateTime(2026, 12, 20));
       expect(r.days, 19);
     });
     test('monthly mengikuti tanggal kalender', () {
-      final r = RunwayCalc.compute(plan('monthly', 3000000, anchorDay: 1), DateTime(2026, 12, 2), 6500000);
+      final r = RunwayCalc.compute(plan('monthly', 3000000, anchorDay: 1),
+          DateTime(2026, 12, 2), 6500000);
       expect(r.fullPeriods, 2);
       expect(r.fundedUntil, DateTime(2027, 2, 28));
     });
     test('Utama kosong: hanya periode berjalan', () {
-      final r = RunwayCalc.compute(plan('daily', 50000), DateTime(2026, 12, 2), 0);
+      final r =
+          RunwayCalc.compute(plan('daily', 50000), DateTime(2026, 12, 2), 0);
       expect(r.fullPeriods, 0);
       expect(r.days, 1);
     });

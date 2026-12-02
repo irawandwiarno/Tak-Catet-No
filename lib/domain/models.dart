@@ -1,9 +1,14 @@
 import 'package:jatah/core/utils/date_util.dart';
 
+/// Kode dompet jatah: 'allowance' (jatah pertama) atau 'allowance_<n>'.
+bool isPocket(String? code) =>
+    code == 'allowance' || (code?.startsWith('allowance_') ?? false);
+
 class PlanInput {
   PlanInput({
     required this.type,
     required this.amount,
+    this.name,
     this.customDays,
     this.anchorDate,
     this.anchorDay,
@@ -17,6 +22,9 @@ class PlanInput {
   });
   final String type; // daily|weekly|monthly|custom_days
   final int amount;
+
+  /// Nama jatah (mis. "Makan harian"); null = label tipe.
+  final String? name;
   final int? customDays;
   final DateTime? anchorDate;
   final int? anchorDay;
@@ -29,10 +37,14 @@ class PlanInput {
   final bool countDirectExpense;
 
   BudgetPlan toPlan(DateTime anchor,
-          {String id = 'preview', int version = 1}) =>
+          {String id = 'preview',
+          int version = 1,
+          String walletCode = 'allowance'}) =>
       BudgetPlan(
         id: id,
         version: version,
+        walletCode: walletCode,
+        name: name,
         type: type,
         amount: amount,
         customDays: customDays,
@@ -54,6 +66,8 @@ class BudgetPlan {
   BudgetPlan({
     required this.id,
     required this.version,
+    this.walletCode = 'allowance',
+    this.name,
     required this.type,
     required this.amount,
     this.customDays,
@@ -72,6 +86,10 @@ class BudgetPlan {
 
   final String id;
   final int version;
+
+  /// Dompet jatah yang diisi plan ini.
+  final String walletCode;
+  final String? name;
   final String type;
   final int amount;
   final int? customDays;
@@ -90,6 +108,8 @@ class BudgetPlan {
   factory BudgetPlan.fromMap(Map<String, Object?> m) => BudgetPlan(
         id: m['id'] as String,
         version: m['version'] as int,
+        walletCode: (m['wallet_code'] as String?) ?? 'allowance',
+        name: m['name'] as String?,
         type: m['type'] as String,
         amount: m['amount'] as int,
         customDays: m['custom_days'] as int?,
@@ -105,6 +125,18 @@ class BudgetPlan {
         countDirectExpense: (m['count_direct_expense'] as int) == 1,
         startAt: m['start_at'] as int,
       );
+
+  /// Urutan dana untuk pengeluaran auto: jatah ini → Tabungan → Utama.
+  /// ('allowance' di overflow_order = "jatah milik plan ini".)
+  List<String> get fundingOrder => [
+        for (final c in overflowOrder) c == 'allowance' ? walletCode : c,
+      ];
+
+  /// Nama tampilan: nama kustom, atau label tipe tanpa awalan "Jatah ".
+  String get displayName {
+    final n = name?.trim() ?? '';
+    return n.isNotEmpty ? n : label.replaceFirst('Jatah ', '');
+  }
 
   String get label {
     switch (type) {
@@ -197,6 +229,7 @@ class ExpenseDraft {
     this.note,
     this.mode = 'auto', // auto | single
     this.walletCode,
+    this.pocket,
     required this.occurredAt,
     this.source = 'manual',
     this.idempotencyKey,
@@ -207,6 +240,10 @@ class ExpenseDraft {
   final String? note;
   final String mode;
   final String? walletCode;
+
+  /// Jatah yang dibebani. Null → default kategori → jatah pertama.
+  /// Mode single ke dompet jatah juga menentukan jatahnya.
+  final String? pocket;
   final DateTime occurredAt;
   final String source;
   final String? idempotencyKey;

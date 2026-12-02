@@ -25,7 +25,7 @@ void main() {
       final decoded = format == BackupFormat.excel
           ? BackupCodec.decodeExcel(bytes)
           : BackupCodec.decodeJson(bytes);
-      expect(decoded['schema_version'], 1, reason: '$format');
+      expect(decoded['schema_version'], 2, reason: '$format');
 
       // Ubah data supaya restore benar-benar mengganti.
       await e.postExpense(ExpenseDraft(amount: 9000, occurredAt: clock.t));

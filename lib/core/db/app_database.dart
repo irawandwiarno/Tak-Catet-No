@@ -2,19 +2,22 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 class AppDatabase {
-  static const schemaVersion = 1;
+  /// v1: satu jatah. v2: multi-jatah (satu dompet + plan aktif per jatah).
+  static const schemaVersion = 2;
 
-  static Future<Database> open({String? path}) async {
+  static Future<Database> open({String? path, int? version}) async {
     final file = path ?? p.join(await getDatabasesPath(), 'jatah.db');
+    final target = version ?? schemaVersion;
     return openDatabase(
       file,
-      version: schemaVersion,
+      version: target,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
         try {
           await db.rawQuery('PRAGMA journal_mode = WAL');
         } catch (_) {}
       },
+      // DB baru = skema v1 + migrasi berurutan, agar DB baru & hasil upgrade identik.
       onCreate: (db, v) async {
         final batch = db.batch();
         for (final s in _ddl) {
@@ -22,8 +25,49 @@ class AppDatabase {
         }
         await batch.commit(noResult: true);
         await _seed(db);
+        await _migrate(db, 1, v);
       },
+      onUpgrade: (db, from, to) => _migrate(db, from, to),
     );
+  }
+
+  static Future<void> _migrate(Database db, int from, int to) async {
+    if (from < 2 && to >= 2) await _migrateTo2(db);
+  }
+
+  /// v2 — multi-jatah:
+  ///  - budget_plans.wallet_code: dompet jatah milik plan (plan lama → 'allowance')
+  ///  - budget_plans.name: nama jatah (mis. "Makan harian")
+  ///  - satu plan aktif PER dompet jatah (bukan satu global)
+  ///  - categories.default_wallet: jatah default per kategori
+  ///  - pending plan per dompet: setting 'pending_plan_id:<wallet>'
+  static Future<void> _migrateTo2(Database db) async {
+    await db.transaction((txn) async {
+      await txn.execute(
+          "ALTER TABLE budget_plans ADD COLUMN wallet_code TEXT NOT NULL DEFAULT 'allowance'");
+      await txn.execute('ALTER TABLE budget_plans ADD COLUMN name TEXT');
+      await txn.execute('DROP INDEX IF EXISTS idx_one_active_plan');
+      await txn.execute(
+          'CREATE UNIQUE INDEX idx_one_active_plan_per_wallet ON budget_plans(wallet_code) WHERE is_active = 1');
+      await txn
+          .execute('ALTER TABLE categories ADD COLUMN default_wallet TEXT');
+      await txn.execute(
+          "UPDATE wallets SET name = 'Jatah' WHERE code = 'allowance' AND name = 'Dompet Jatah'");
+      final pending = await txn.query('app_settings',
+          where: 'key = ?', whereArgs: ['pending_plan_id']);
+      if (pending.isNotEmpty && (pending.first['value'] as String).isNotEmpty) {
+        await txn.insert(
+            'app_settings',
+            {
+              'key': 'pending_plan_id:allowance',
+              'value': pending.first['value'],
+              'updated_at': DateTime.now().millisecondsSinceEpoch,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await txn.delete('app_settings',
+          where: 'key = ?', whereArgs: ['pending_plan_id']);
+    });
   }
 
   static const _ddl = <String>[

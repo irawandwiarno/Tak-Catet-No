@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:jatah/core/db/app_database.dart';
@@ -10,15 +11,21 @@ class FakeClock {
   DateTime call() => t;
 }
 
-Future<(JatahEngine, FakeClock)> makeEngine(DateTime start) async {
+/// Tiap pemanggilan memakai file DB sementara sendiri. (inMemoryDatabasePath
+/// dipakai bersama oleh semua test dalam satu file → data bocor antar test.)
+Future<(JatahEngine, FakeClock)> makeEngine(DateTime start,
+    {int? schemaVersion}) async {
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
-  final db = await AppDatabase.open(path: inMemoryDatabasePath);
+  final dir = Directory.systemTemp.createTempSync('jatah_test_');
+  final db = await AppDatabase.open(
+      path: '${dir.path}/jatah.db', version: schemaVersion);
   final clock = FakeClock(start);
   return (JatahEngine(db, clock: clock.call), clock);
 }
 
-Future<void> expectBalances(JatahEngine e, {int? main, int? allowance, int? savings}) async {
+Future<void> expectBalances(JatahEngine e,
+    {int? main, int? allowance, int? savings}) async {
   final b = await e.balances();
   if (main != null) expect(b['main'], main, reason: 'main');
   if (allowance != null) expect(b['allowance'], allowance, reason: 'allowance');
@@ -26,7 +33,17 @@ Future<void> expectBalances(JatahEngine e, {int? main, int? allowance, int? savi
 }
 
 Future<int> count(JatahEngine e, String table, [String where = '1=1']) async =>
-    (await e.db.rawQuery('SELECT COUNT(*) AS n FROM $table WHERE $where')).first['n'] as int;
+    (await e.db.rawQuery('SELECT COUNT(*) AS n FROM $table WHERE $where'))
+        .first['n'] as int;
 
-PlanInput dailyPlan({int amount = 30000, String leftover = 'to_savings', bool fallback = false, String missed = 'process_all'}) =>
-    PlanInput(type: 'daily', amount: amount, leftoverPolicy: leftover, refillFallbackSavings: fallback, missedPolicy: missed);
+PlanInput dailyPlan(
+        {int amount = 30000,
+        String leftover = 'to_savings',
+        bool fallback = false,
+        String missed = 'process_all'}) =>
+    PlanInput(
+        type: 'daily',
+        amount: amount,
+        leftoverPolicy: leftover,
+        refillFallbackSavings: fallback,
+        missedPolicy: missed);

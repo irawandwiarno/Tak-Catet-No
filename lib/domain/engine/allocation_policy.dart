@@ -11,7 +11,7 @@ class AllocationResult {
       legs.where((l) => l.walletCode == code).fold(0, (a, l) => a + l.amount);
 }
 
-String _roleFor(String code) => code == 'allowance'
+String _roleFor(String code) => isPocket(code)
     ? 'primary'
     : (code == 'savings' ? 'overflow_savings' : 'overflow_main');
 
