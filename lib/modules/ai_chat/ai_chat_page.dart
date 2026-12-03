@@ -4,8 +4,9 @@ import 'dart:ui' as ui;
 import 'package:dio/dio.dart';
 import 'package:jatah/app/imports.dart';
 import 'package:jatah/core/utils/calc.dart';
+import 'package:jatah/data/remote/ai_client.dart';
 import 'package:jatah/data/remote/ai_config.dart';
-import 'package:jatah/data/remote/gemini_client.dart';
+import 'package:jatah/data/remote/ai_provider.dart';
 import 'package:jatah/domain/engine/runway_calc.dart';
 import 'package:uuid/uuid.dart';
 
@@ -82,21 +83,58 @@ class ChatController extends GetxController {
   final core = Get.find<CoreController>();
   final messages = <ChatMessage>[].obs;
   final sending = false.obs;
-  final _client = GeminiClient();
   CancelToken? _requestToken;
   bool _stopRequested = false;
   String _session = 'default';
   DateTime? _lastCall;
 
-  // ── Pemilihan model (dipakai composer chat & Pengaturan) ──
+  // ── Penyedia & model AI (dipakai composer chat & Pengaturan) ──
+  final provider = Rx<AiProvider>(AiProvider.gemini);
   final aiModel = 'gemini-2.5-flash'.obs;
+
+  /// URL API untuk penyedia 'Lainnya' (kompatibel OpenAI).
+  final customBaseUrl = ''.obs;
   final models = <String>[].obs;
   final modelsLoading = false.obs;
   final modelsError = RxnString();
 
+  /// Kunci setting model per penyedia ('ai_model' = Gemini, kunci lama).
+  static String _modelKey(String provider) =>
+      provider == 'gemini' ? 'ai_model' : 'ai_model:$provider';
+
+  AiClient get _client =>
+      AiClient.of(provider.value, baseUrl: customBaseUrl.value);
+
   Future<void> _loadModelSetting() async {
+    provider.value =
+        AiProvider.byId(await core.engine.getSetting('ai_provider'));
+    customBaseUrl.value =
+        (await core.engine.getSetting('ai_base_url:custom')) ?? '';
     aiModel.value =
-        (await core.engine.getSetting('ai_model')) ?? 'gemini-2.5-flash';
+        (await core.engine.getSetting(_modelKey(provider.value.id))) ??
+            provider.value.defaultModel;
+  }
+
+  /// Ganti penyedia aktif (dari modal API key). [baseUrl] untuk 'Lainnya'.
+  Future<void> setProvider(AiProvider p, {String? baseUrl}) async {
+    provider.value = p;
+    await core.engine.setSetting('ai_provider', p.id);
+    if (baseUrl != null) {
+      customBaseUrl.value = baseUrl.trim();
+      await core.engine.setSetting('ai_base_url:custom', baseUrl.trim());
+    }
+    aiModel.value =
+        (await core.engine.getSetting(_modelKey(p.id))) ?? p.defaultModel;
+    models.clear(); // daftar model milik penyedia lama
+    modelsError.value = null;
+  }
+
+  /// Key penyedia aktif. 'Lainnya' boleh tanpa key (mis. server lokal).
+  Future<String?> _activeKey() async {
+    final k = await AiConfig.key(provider.value.id);
+    if (k != null && k.isNotEmpty) return k;
+    if (provider.value.isCustom && customBaseUrl.value.isNotEmpty) return '';
+    return null;
   }
 
   /// Ambil daftar model dari API (di-cache; [force] untuk muat ulang).
@@ -105,9 +143,10 @@ class ChatController extends GetxController {
     modelsLoading.value = true;
     modelsError.value = null;
     try {
-      final key = await AiConfig.key();
-      if (key == null || key.isEmpty) {
-        modelsError.value = 'Isi API key Gemini di Pengaturan dulu.';
+      final key = await _activeKey();
+      if (key == null) {
+        modelsError.value =
+            'Isi API key ${provider.value.name} di Pengaturan dulu.';
         return;
       }
       models.assignAll(await _client.listModels(key));
@@ -123,7 +162,7 @@ class ChatController extends GetxController {
 
   Future<void> setModel(String m) async {
     aiModel.value = m;
-    await core.engine.setSetting('ai_model', m);
+    await core.engine.setSetting(_modelKey(provider.value.id), m);
   }
 
   @override
@@ -253,23 +292,23 @@ class ChatController extends GetxController {
         await _say(_draftsSummary(drafts), drafts: drafts);
         return;
       }
-      // 2) Gemini bila diaktifkan & ada key
+      // 2) AI (penyedia aktif) bila diaktifkan & ada key
       final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
-      final key = await AiConfig.key();
+      final key = await _activeKey();
 
-      debugPrint(
-          'AI enabled=$enabled, adaKey=${key != null && key.isNotEmpty}');
+      debugPrint('AI enabled=$enabled, provider=${provider.value.id}, '
+          'adaKey=${key != null}');
       if (_stopRequested) {
         await _say('Permintaan AI dihentikan.');
         return;
       }
-      if (enabled && key != null && key.isNotEmpty) {
+      if (enabled && key != null) {
         if (_lastCall != null &&
             DateTime.now().difference(_lastCall!).inMilliseconds < 5000) {
           await _say('Pelan-pelan ya, coba lagi sebentar lagi.');
           return;
         }
-        await _runGemini(_withQuote(text, quote), key);
+        await _runAi(_withQuote(text, quote), key);
         return;
       }
       // 3) Jawaban lokal dari DB
@@ -288,12 +327,12 @@ class ChatController extends GetxController {
     _stopRequested = false;
     try {
       final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
-      final key = await AiConfig.key();
-      if (!enabled || key == null || key.isEmpty) {
+      final key = await _activeKey();
+      if (!enabled || key == null) {
         await _say('AI belum aktif atau API key belum tersedia.', error: true);
         return;
       }
-      await _runGemini(text, key);
+      await _runAi(text, key);
     } catch (e) {
       await _say('Gagal mencoba ulang: $e', error: true, retryText: text);
     } finally {
@@ -302,16 +341,16 @@ class ChatController extends GetxController {
     }
   }
 
-  Future<void> _runGemini(String text, String key) async {
+  Future<void> _runAi(String text, String key) async {
     _lastCall = DateTime.now();
     final cancelToken = CancelToken();
     _requestToken = cancelToken;
     try {
-      await _askGemini(text, key, cancelToken);
+      await _askAi(text, key, cancelToken);
     } on AiCancelledException {
       await _say('Permintaan AI dihentikan.');
     } on AiException catch (e) {
-      debugPrint('Gemini gagal: ${e.message}');
+      debugPrint('AI (${provider.value.id}) gagal: ${e.message}');
       await _say(e.message, error: true, retryText: e.retryable ? text : null);
     } catch (e) {
       await _say('Maaf, ada kendala: $e', error: true, retryText: text);
@@ -519,7 +558,7 @@ class ChatController extends GetxController {
         out.add({'role': role, 'text': t});
       }
     }
-    // Gemini: giliran pertama sebaiknya dari user.
+    // Semua penyedia: giliran pertama sebaiknya dari user.
     while (out.isNotEmpty && out.first['role'] == 'model') {
       out.removeAt(0);
     }
@@ -583,8 +622,7 @@ class ChatController extends GetxController {
     };
   }
 
-  Future<void> _askGemini(
-      String text, String key, CancelToken cancelToken) async {
+  Future<void> _askAi(String text, String key, CancelToken cancelToken) async {
     // Pesan user terakhir = pesan saat ini (tanpa kutipan balasan).
     final allMessages = messages.toList();
     final currentIndex = allMessages.lastIndexWhere((m) => m.role == 'user');
@@ -1786,11 +1824,19 @@ Future<void> showModelSheet(ChatController chat) {
               padding: const EdgeInsets.fromLTRB(20, 12, 8, 4),
               child: Row(children: [
                 Expanded(
-                  child: Text('Pilih model AI',
-                      style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary)),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Pilih model AI',
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                                color: c.textPrimary)),
+                        Obx(() => Text(
+                            '${chat.provider.value.name} · ganti penyedia di Pengaturan',
+                            style:
+                                TextStyle(fontSize: 12, color: c.textMuted))),
+                      ]),
                 ),
                 Obx(() => IconButton(
                       tooltip: 'Muat ulang',

@@ -1,6 +1,7 @@
 import 'package:jatah/app/imports.dart';
 import 'package:jatah/data/backup_service.dart';
 import 'package:jatah/data/remote/ai_config.dart';
+import 'package:jatah/data/remote/ai_provider.dart';
 import 'package:jatah/modules/settings/widget/api_key_dialog.dart';
 
 class SettingsController extends GetxController {
@@ -16,8 +17,16 @@ class SettingsController extends GetxController {
 
   Future<void> load() async {
     aiEnabled.value = (await core.engine.getSetting('ai_enabled')) != 'false';
-    hasKey.value = ((await AiConfig.key()) ?? '').isNotEmpty;
+    final p = AiProvider.byId(await core.engine.getSetting('ai_provider'));
+    providerName.value = p.name;
+    hasKey.value = ((await AiConfig.key(p.id)) ?? '').isNotEmpty ||
+        (p.isCustom &&
+            ((await core.engine.getSetting('ai_base_url:custom')) ?? '')
+                .isNotEmpty);
   }
+
+  /// Nama penyedia AI aktif (untuk subjudul di Pengaturan).
+  final providerName = AiProvider.gemini.name.obs;
 
   Future<void> setAiEnabled(bool v) async {
     aiEnabled.value = v;
@@ -29,7 +38,7 @@ class SettingsController extends GetxController {
       const ApiKeyDialog(),
       barrierDismissible: false,
     );
-    if (result != null) hasKey.value = result;
+    if (result != null) await load();
   }
 
   Future<void> reconcile() async {
@@ -187,8 +196,9 @@ class SettingsPage extends StatelessWidget {
             Obx(() => SettingsTile(
                   icon: Icons.key_rounded,
                   tint: const Color(0xFFF59E0B),
-                  title: 'API key Gemini',
-                  subtitle: s.hasKey.value ? 'Tersimpan aman' : 'Belum diatur',
+                  title: 'Penyedia & API key',
+                  subtitle:
+                      '${s.providerName.value} · ${s.hasKey.value ? 'tersimpan aman' : 'belum diatur'}',
                   enabled: s.aiEnabled.value,
                   onTap: s.editKey,
                 )),

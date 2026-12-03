@@ -75,11 +75,45 @@ void main() {
       // ── Modal API key ──
       await show(mode, const Scaffold(body: ApiKeyDialog()));
       await tester.pump();
-      expect(find.text('API key Gemini'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('Penyedia & API key'), findsOneWidget);
+      expect(find.text('Google Gemini'), findsOneWidget);
       expect(find.text('Tempel'), findsOneWidget);
-      await tester.enterText(find.byType(TextField), 'AIzaTEST');
+
+      Future<void> anim() async {
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+      }
+
+      // Pilih Claude dari daftar penyedia.
+      await tester.tap(find.text('Google Gemini'));
+      await anim();
+      expect(find.text('DeepSeek'), findsOneWidget);
+      expect(find.text('Qwen (Alibaba Cloud)'), findsOneWidget);
+      await tester.tap(find.text('Anthropic Claude'));
+      await anim();
+      expect(find.text('Anthropic Claude'), findsOneWidget);
+      expect(find.text('sk-ant-…'), findsOneWidget, reason: 'petunjuk key');
+      final save = find.widgetWithText(FilledButton, 'Pakai ini');
+      expect(tester.widget<FilledButton>(save).onPressed, isNull,
+          reason: 'tanpa key belum bisa disimpan');
+      await tester.enterText(find.byType(TextField), 'sk-ant-TEST');
       await tester.pump();
       expect(find.text('Tempel'), findsNothing);
+      expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, 'Simpan'))
+              .onPressed,
+          isNotNull);
+
+      // 'Lainnya' menambah kolom URL.
+      await tester.tap(find.text('Anthropic Claude'));
+      await anim();
+      await tester.tap(find.text('Lainnya (kompatibel OpenAI)'));
+      await anim();
+      expect(find.byType(TextField), findsNWidgets(2));
+      expect(find.text('https://…/v1'), findsOneWidget);
       expect(tester.takeException(), isNull, reason: '$mode key');
     }
     expect(core.pockets.length, 2);
