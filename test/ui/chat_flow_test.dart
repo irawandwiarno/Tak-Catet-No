@@ -60,8 +60,12 @@ void main() {
     // 3) Tekan lama → menu → Balas → kutipan tampil di atas input.
     await tester.longPress(find.text(chat.messages.last.text));
     await frames(5);
-    expect(find.text('Salin teks'), findsOneWidget);
-    expect(find.text('Hapus pesan'), findsOneWidget);
+    expect(find.text('Salin'), findsOneWidget);
+    expect(find.text('Hapus'), findsOneWidget);
+    expect(find.byType(BackdropFilter), findsOneWidget, reason: 'latar blur');
+    // Gelembung tampil dua kali: asli (di bawah blur) + salinan terangkat.
+    expect(find.text(chat.messages.last.text), findsNWidgets(2));
+    expect(tester.takeException(), isNull);
     await tester.tap(find.text('Balas'));
     await frames(5);
     expect(chat.replyTo.value, isNotNull);
@@ -80,7 +84,7 @@ void main() {
     final n = chat.messages.length;
     await tester.longPress(find.text('kalau 300k?'));
     await frames(5);
-    await tester.tap(find.text('Hapus pesan'));
+    await tester.tap(find.text('Hapus'));
     await frames(5);
     expect(chat.messages.length, n - 1);
 

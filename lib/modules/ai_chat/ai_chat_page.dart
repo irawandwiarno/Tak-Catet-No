@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:dio/dio.dart';
 import 'package:jatah/app/imports.dart';
 import 'package:jatah/core/utils/calc.dart';
@@ -1241,9 +1242,8 @@ class _ChatPanelState extends State<ChatPanel> {
               crossAxisAlignment:
                   isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
               children: [
-                GestureDetector(
-                  onLongPress: () => _showMessageActions(m),
-                  child: _bubble(
+                Builder(builder: (bctx) {
+                  final bubble = _bubble(
                       c,
                       Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -1253,8 +1253,12 @@ class _ChatPanelState extends State<ChatPanel> {
                               _QuoteBox(text: m.replyTo!, color: fg),
                             Text(m.text, style: TextStyle(color: fg)),
                           ]),
-                      isUser),
-                ),
+                      isUser);
+                  return GestureDetector(
+                    onLongPress: () => _showMessageActions(m, bctx, bubble),
+                    child: bubble,
+                  );
+                }),
                 for (final d in m.drafts) DraftCard(d, _chat),
                 if (m.drafts.length > 1)
                   Obx(() {
@@ -1447,48 +1451,42 @@ class _ChatPanelState extends State<ChatPanel> {
   }
 
   /// Menu tekan lama pada gelembung chat.
-  Future<void> _showMessageActions(ChatMessage m) async {
+  /// [anchor] = context gelembung (untuk posisi), [bubble] = salinannya
+  /// yang "terangkat" di atas latar blur.
+  Future<void> _showMessageActions(
+      ChatMessage m, BuildContext anchor, Widget bubble) async {
+    final box = anchor.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
     HapticFeedback.mediumImpact();
+    FocusManager.instance.primaryFocus?.unfocus();
+    final rect = box.localToGlobal(Offset.zero) & box.size;
     final isUser = m.role == 'user';
-    final c = AppColors.of(context);
-    Widget item(String id, IconData icon, String label,
-            {bool danger = false}) =>
-        Material(
-          type: MaterialType.transparency,
-          child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-            leading: Icon(icon, color: danger ? c.danger : c.textSecondary),
-            title: Text(label,
-                style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w500,
-                    color: danger ? c.danger : c.textPrimary)),
-            onTap: () => Get.back(result: id),
-          ),
-        );
-    final action = await showAppSheet<String>(
-        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      // Pratinjau pesan.
-      Container(
-        padding: const EdgeInsets.all(12),
-        margin: const EdgeInsets.only(bottom: 8),
-        decoration: BoxDecoration(
-            color: c.surfaceAlt, borderRadius: BorderRadius.circular(14)),
-        child: Text(m.text,
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13.5, color: c.textSecondary)),
+    final action = await Navigator.of(context).push<String>(PageRouteBuilder(
+      opaque: false,
+      barrierDismissible: true,
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 160),
+      reverseTransitionDuration: const Duration(milliseconds: 120),
+      pageBuilder: (_, anim, __) => _BubbleMenuOverlay(
+        anim: anim,
+        rect: rect,
+        bubble: bubble,
+        alignRight: isUser,
+        actions: [
+          const _BubbleAction('copy', Icons.copy_rounded, 'Salin'),
+          const _BubbleAction('reply', Icons.reply_rounded, 'Balas'),
+          if (isUser)
+            const _BubbleAction('resend', Icons.refresh_rounded, 'Kirim ulang'),
+          if (isUser)
+            const _BubbleAction('edit', Icons.edit_outlined, 'Edit & kirim'),
+          if (!isUser && m.drafts.isEmpty)
+            const _BubbleAction(
+                'ask', Icons.help_outline_rounded, 'Jelaskan lebih rinci'),
+          const _BubbleAction('delete', Icons.delete_outline_rounded, 'Hapus',
+              danger: true),
+        ],
       ),
-      item('copy', Icons.copy_rounded, 'Salin teks'),
-      item('reply', Icons.reply_rounded, 'Balas'),
-      if (isUser) item('resend', Icons.refresh_rounded, 'Kirim ulang'),
-      if (isUser) item('edit', Icons.edit_outlined, 'Edit & kirim'),
-      if (!isUser && m.drafts.isEmpty)
-        item('ask', Icons.help_outline_rounded, 'Jelaskan lebih rinci'),
-      item('delete', Icons.delete_outline_rounded, 'Hapus pesan', danger: true),
-    ]));
+    ));
     if (!mounted || action == null) return;
     switch (action) {
       case 'copy':
@@ -1526,6 +1524,155 @@ class _ChatPanelState extends State<ChatPanel> {
           child: child,
         ),
       );
+}
+
+class _BubbleAction {
+  const _BubbleAction(this.id, this.icon, this.label, {this.danger = false});
+  final String id;
+  final IconData icon;
+  final String label;
+  final bool danger;
+}
+
+/// Menu tekan lama ala WhatsApp: latar blur, gelembung "terangkat" di
+/// posisinya, menu mengambang tepat di bawah/atasnya. Route transparan
+/// ringan (tanpa bottom sheet) agar terasa instan.
+class _BubbleMenuOverlay extends StatelessWidget {
+  const _BubbleMenuOverlay({
+    required this.anim,
+    required this.rect,
+    required this.bubble,
+    required this.alignRight,
+    required this.actions,
+  });
+  final Animation<double> anim;
+  final Rect rect;
+  final Widget bubble;
+  final bool alignRight;
+  final List<_BubbleAction> actions;
+
+  static const _itemH = 46.0, _menuW = 220.0, _gap = 8.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final mq = MediaQuery.of(context);
+    final size = mq.size;
+    final top = mq.padding.top + 8,
+        bottom = size.height - mq.padding.bottom - 8;
+    final menuH = actions.length * _itemH + (actions.length - 1) + 8;
+
+    // Bawah gelembung bila muat; selain itu di atas; gelembung sangat
+    // panjang → menu menempel di bawah layar (menutupi sebagian gelembung).
+    final double menuTop;
+    final bool below;
+    if (rect.bottom + _gap + menuH <= bottom) {
+      menuTop = rect.bottom + _gap;
+      below = true;
+    } else if (rect.top - _gap - menuH >= top) {
+      menuTop = rect.top - _gap - menuH;
+      below = false;
+    } else {
+      menuTop = bottom - menuH;
+      below = true;
+    }
+    final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+    final origin = Alignment(alignRight ? 1 : -1, below ? -1 : 1);
+
+    return Material(
+      type: MaterialType.transparency,
+      child: Stack(children: [
+        // Latar blur; ketuk di mana saja untuk menutup.
+        Positioned.fill(
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => Navigator.of(context).pop(),
+            child: FadeTransition(
+              opacity: curved,
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 6, sigmaY: 6),
+                child: ColoredBox(color: Colors.black.withValues(alpha: .22)),
+              ),
+            ),
+          ),
+        ),
+        // Gelembung terangkat di posisi aslinya.
+        Positioned.fromRect(
+          rect: rect,
+          child: IgnorePointer(
+            child: ScaleTransition(
+              scale: Tween(begin: 1.0, end: 1.03).animate(curved),
+              alignment:
+                  alignRight ? Alignment.centerRight : Alignment.centerLeft,
+              child: bubble,
+            ),
+          ),
+        ),
+        // Menu mengambang.
+        Positioned(
+          top: menuTop,
+          left: alignRight ? null : 16,
+          right: alignRight ? 16 : null,
+          width: _menuW,
+          child: FadeTransition(
+            opacity: curved,
+            child: ScaleTransition(
+              scale: Tween(begin: .85, end: 1.0).animate(curved),
+              alignment: origin,
+              child: Container(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                decoration: BoxDecoration(
+                  color: c.bg,
+                  borderRadius: BorderRadius.circular(16),
+                  boxShadow: [
+                    BoxShadow(
+                        color: Colors.black.withValues(alpha: .18),
+                        blurRadius: 24,
+                        offset: const Offset(0, 8)),
+                  ],
+                ),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  for (var i = 0; i < actions.length; i++) ...[
+                    if (i > 0)
+                      Divider(
+                          height: 1, thickness: 1, indent: 48, color: c.border),
+                    InkWell(
+                      onTap: () => Navigator.of(context).pop(actions[i].id),
+                      child: SizedBox(
+                        height: _itemH,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(children: [
+                            Icon(actions[i].icon,
+                                size: 20,
+                                color: actions[i].danger
+                                    ? c.danger
+                                    : c.textSecondary),
+                            const SizedBox(width: 14),
+                            Expanded(
+                              child: Text(actions[i].label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w500,
+                                      color: actions[i].danger
+                                          ? c.danger
+                                          : c.textPrimary)),
+                            ),
+                          ]),
+                        ),
+                      ),
+                    ),
+                  ],
+                ]),
+              ),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
 }
 
 /// Kutipan pesan yang dibalas (di dalam gelembung atau di atas input).
