@@ -11,6 +11,10 @@ class FakeClock {
   DateTime call() => t;
 }
 
+/// Jam engine untuk test UI: harus hari ini, karena layar memakai
+/// DateTime.now() ("Hari ini", tanggal pengeluaran default).
+DateTime uiNow() => DateTime.now();
+
 /// Tiap pemanggilan memakai file DB sementara sendiri. (inMemoryDatabasePath
 /// dipakai bersama oleh semua test dalam satu file → data bocor antar test.)
 Future<(JatahEngine, FakeClock)> makeEngine(DateTime start,

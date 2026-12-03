@@ -10,7 +10,7 @@ void main() {
   testWidgets('Kartu draft AI: tombol satu baris di layar sempit',
       (tester) async {
     await tester.runAsync(() async {
-      final (e, _) = await makeEngine(DateTime(2026, 12, 2, 9));
+      final (e, _) = await makeEngine(uiNow());
       await e.completeOnboarding(
           capital: 1000000,
           plan: PlanInput(type: 'daily', amount: 30000, name: 'Makan'));

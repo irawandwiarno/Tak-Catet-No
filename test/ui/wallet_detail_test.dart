@@ -11,7 +11,7 @@ void main() {
   testWidgets('Detail dompet (Utama/Jatah/Tabungan) rapi & filter berfungsi',
       (tester) async {
     await tester.runAsync(() async {
-      final (e, clock) = await makeEngine(DateTime(2026, 12, 2, 9));
+      final (e, clock) = await makeEngine(uiNow());
       await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
       await e.postExpense(ExpenseDraft(
           amount: 15000, note: 'Kopi susu gula aren', occurredAt: clock.t));

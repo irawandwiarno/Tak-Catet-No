@@ -13,7 +13,7 @@ void main() {
       (tester) async {
     late CoreController core;
     await tester.runAsync(() async {
-      final (engine, _) = await makeEngine(DateTime(2026, 12, 2, 9));
+      final (engine, _) = await makeEngine(uiNow());
       await engine.completeOnboarding(
           capital: 3000000,
           plan: PlanInput(type: 'daily', amount: 30000, name: 'Makan'));

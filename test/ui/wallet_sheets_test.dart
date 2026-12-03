@@ -11,7 +11,7 @@ void main() {
       (tester) async {
     late CoreController core;
     await tester.runAsync(() async {
-      final (e, _) = await makeEngine(DateTime(2026, 12, 2, 9));
+      final (e, _) = await makeEngine(uiNow());
       await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
       core = Get.put(CoreController(e), permanent: true);
       await core.refresh(roll: false);
