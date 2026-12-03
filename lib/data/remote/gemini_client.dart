@@ -190,6 +190,9 @@ class GeminiClient {
     required Future<Map<String, Object?>> Function(
             String name, Map<String, dynamic> args)
         onToolCall,
+    // true: setelah draft dibuat, beri model satu giliran lagi untuk item
+    // lain (pesan berisi beberapa nominal). false: langsung selesai (hemat).
+    bool continueAfterAction = false,
   }) async {
     final contents = <Map<String, dynamic>>[
       for (final h in history)
@@ -299,7 +302,7 @@ class GeminiClient {
         if (responses.isEmpty) {
           throw AiException('Asisten meminta aksi yang tidak dikenal.');
         }
-        if (actionPrepared) {
+        if (actionPrepared && !(continueAfterAction && toolTurns < 2)) {
           return AiReply(
               reply:
                   'Draft aksi siap. Periksa rinciannya dan konfirmasi di bawah.');

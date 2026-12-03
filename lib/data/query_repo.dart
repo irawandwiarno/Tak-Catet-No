@@ -194,15 +194,25 @@ class QueryRepo {
     return id;
   }
 
-  Future<void> saveMessage(String session, String role, String text) =>
-      db.insert('ai_messages', {
-        'id': '${DateTime.now().microsecondsSinceEpoch}$role',
-        'session_id': session,
-        'role': role,
-        'content': text,
-        'status': 'ok',
-        'created_at': DateTime.now().millisecondsSinceEpoch,
-      });
+  /// Simpan pesan; mengembalikan id-nya. [payload] = JSON tambahan
+  /// (mis. kutipan balasan).
+  Future<String> saveMessage(String session, String role, String text,
+      {String? payload}) async {
+    final id = '${DateTime.now().microsecondsSinceEpoch}$role';
+    await db.insert('ai_messages', {
+      'id': id,
+      'session_id': session,
+      'role': role,
+      'content': text,
+      'payload_json': payload,
+      'status': 'ok',
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    });
+    return id;
+  }
+
+  Future<void> deleteMessage(String id) =>
+      db.delete('ai_messages', where: 'id=?', whereArgs: [id]);
 
   Future<List<DbRow>> lastMessages(String session, {int limit = 30}) async {
     final r = await db.query('ai_messages',

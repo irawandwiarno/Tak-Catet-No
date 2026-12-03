@@ -162,6 +162,22 @@ class LocalParser {
   static const _keywords = <String, String>{
     'makan': 'c_food',
     'nasi': 'c_food',
+    'batagor': 'c_food',
+    'siomay': 'c_food',
+    'gorengan': 'c_food',
+    'martabak': 'c_food',
+    'sate': 'c_food',
+    'soto': 'c_food',
+    'bubur': 'c_food',
+    'pecel': 'c_food',
+    'roti': 'c_food',
+    'galon': 'c_grocery',
+    'beras': 'c_grocery',
+    'gas': 'c_grocery',
+    'elpiji': 'c_grocery',
+    'telur': 'c_grocery',
+    'sayur': 'c_grocery',
+    'minyak': 'c_grocery',
     'warteg': 'c_food',
     'ayam': 'c_food',
     'mie': 'c_food',
@@ -221,17 +237,64 @@ class LocalParser {
     return 'c_other';
   }
 
-  static ParsedDraft? parse(String input, DateTime today) {
-    var t = input.toLowerCase().trim();
-    if (t.isEmpty) return null;
-    var date = dOnly(today);
+  // ───────────── Saring maksud: bukan setiap angka = pengeluaran ─────────────
 
+  static final _explicitRecord =
+      RegExp(r'^\s*(tolong\s+)?(catat|catatkan|simpan|input)\b');
+
+  /// Pertanyaan, pengandaian, atau rencana — mis. "jika beli aquarium 600k
+  /// cukup sampai kapan?", "mau beli hp 3jt, boleh?". Tidak boleh dicatat.
+  static bool isQuestionOrHypothetical(String text) {
+    final t = text.toLowerCase();
+    if (_explicitRecord.hasMatch(t)) return false;
+    if (t.contains('?')) return true;
+    return RegExp(
+            r'\b(jika|jikalau|kalau|kalo|klo|seandainya|andai(kan)?|misal(nya)?|'
+            r'apakah|apa|berapa|brp|kapan|gimana|gmn|bagaimana|bisa(kah)?|'
+            r'cukup|sampai|sampe|bertahan|boleh(kah)?|sebaiknya|mending|'
+            r'rencana|mau|pengen|pingin|ingin|niat|hitung(in|kan)?|'
+            r'estimasi|perkiraan|kira[- ]kira|simulasi(kan)?)\b')
+        .hasMatch(t);
+  }
+
+  /// Merujuk transaksi sebelumnya ("yang tadi jadi 20k", "salah, harusnya
+  /// 25rb") — perlu konteks percakapan, jadi serahkan ke AI.
+  static bool isFollowUp(String text) {
+    final t = text.toLowerCase();
+    return RegExp(r'\b(yang|yg)\s+(tadi|barusan|itu|kemarin)\b|'
+            r'\b(jadi|harusnya|seharusnya|bukan|salah|ubah|ganti|koreksi|'
+            r'edit|hapus|batal(kan)?|revisi)\b')
+        .hasMatch(t);
+  }
+
+  /// Jumlah nominal yang disebut ("makan 15k dan galon 22k" → 2).
+  static int amountCount(String text) {
+    final t = text.toLowerCase();
+    return _amtRe.allMatches(t).length + _spokenAmtRe.allMatches(t).length;
+  }
+
+  static final _filler =
+      RegExp(r'\b(saya|aku|gue|gw|ane|tadi|barusan|habis|abis|udah|sudah|beli|'
+          r'membeli|bayar|membayar|buat|untuk|harga(nya)?|seharga|total|catat|'
+          r'catatkan|tolong|dong|ya|yg|yang|nih|deh)\b');
+
+  /// Rapikan catatan: buang kata pengisi ("saya beli makan" → "makan").
+  static String _cleanNote(String note) => note
+      .replaceAll(_filler, ' ')
+      .replaceAll(RegExp(r'[,.;:!]+'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+
+  /// Ambil penanda tanggal ("tgl 5", "kemarin") → (tanggal, teks sisa).
+  static (DateTime, String) _extractDate(String t, DateTime today) {
+    var date = dOnly(today);
     final tgl = RegExp(r'\btgl\s?(\d{1,2})\b').firstMatch(t);
     if (tgl != null) {
       final n = int.parse(tgl.group(1)!);
       var d = DateTime(today.year, today.month, n);
-      if (d.month != today.month || d.isAfter(today))
+      if (d.month != today.month || d.isAfter(today)) {
         d = DateTime(today.year, today.month - 1, n);
+      }
       date = d;
       t = t.replaceFirst(tgl.group(0)!, ' ');
     }
@@ -240,6 +303,86 @@ class LocalParser {
       date = addDays(dOnly(today), -1);
       t = t.replaceFirst(kmrn.group(0)!, ' ');
     }
+    return (date, t);
+  }
+
+  /// Beberapa pengeluaran sekaligus: "makan 15k dan galon 22k sama batagor
+  /// 10k" → 3 draft. Satu nominal → sama seperti [parse]. Null bila maksudnya
+  /// pertanyaan/rujukan atau kalimatnya tidak bisa dipecah dengan yakin
+  /// (biar AI yang menangani).
+  static List<ParsedDraft>? parseMany(String input, DateTime today) {
+    final raw = input.toLowerCase().trim();
+    if (raw.isEmpty) return null;
+    if (isQuestionOrHypothetical(raw) || isFollowUp(raw)) return null;
+    var (date, t) = _extractDate(raw, today);
+    if (amountCount(t) <= 1) {
+      final one = parse(input, today);
+      return one == null || one.confidence < 0.8 ? null : [one];
+    }
+    // Multi hanya untuk pengeluaran.
+    if (t.trimLeft().startsWith('+') ||
+        RegExp(r'\b(transfer|trasfer|pindah|gaji|pemasukan)\b').hasMatch(t)) {
+      return null;
+    }
+    // Dompet yang disebut sekali berlaku untuk semua item.
+    final walletRe = RegExp(
+        r'\b(?:dari|pakai|gunakan)\s+(?:(?:rekening|dompet)\s+)?(?:jatah\s+)?([a-z]+(?:\s+harian)?)\b');
+    final wm = walletRe.allMatches(t).toList();
+    String? wallet;
+    if (wm.length == 1) {
+      wallet = explicitWallet(wm.first.group(0)!);
+      if (wallet == null) return null; // dompet tak dikenal → AI
+      t = t.replaceFirst(wm.first.group(0)!, ' ');
+    } else if (wm.length > 1) {
+      return null;
+    }
+    final pieces = t
+        .split(RegExp(
+            r'\s*(?:,|;|\n|&|\b(?:dan|sama|terus|trus|lalu|plus|serta|juga|sm|dn)\b)\s*'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    // Potongan tanpa nominal digabung ke potongan berikutnya
+    // ("makan sama teman 50k" tetap satu item).
+    final chunks = <String>[];
+    var carry = '';
+    for (final p in pieces) {
+      final s = '$carry $p'.trim();
+      if (amountCount(p) == 0) {
+        carry = s;
+      } else {
+        chunks.add(s);
+        carry = '';
+      }
+    }
+    if (carry.isNotEmpty) {
+      if (chunks.isEmpty) return null;
+      chunks[chunks.length - 1] = '${chunks.last} $carry';
+    }
+    if (chunks.length < 2) return null;
+    final out = <ParsedDraft>[];
+    for (final c in chunks) {
+      if (amountCount(c) != 1) return null;
+      final p = parse(c, date);
+      if (p == null || p.kind != 'expense' || p.confidence < 0.8) return null;
+      out.add(ParsedDraft(
+          kind: 'expense',
+          amount: p.amount,
+          categoryId: p.categoryId,
+          wallet: p.wallet ?? wallet,
+          date: date,
+          note: p.note,
+          confidence: p.confidence));
+    }
+    return out;
+  }
+
+  static ParsedDraft? parse(String input, DateTime today) {
+    var t = input.toLowerCase().trim();
+    if (t.isEmpty) return null;
+    if (isQuestionOrHypothetical(t) || isFollowUp(t)) return null;
+    final DateTime date;
+    (date, t) = _extractDate(t, today);
 
     // Transfer intent must be checked before the general amount/expense parser.
     final isTransfer = RegExp(r'\b(transfer|trasfer|pindah)\b').hasMatch(t);
@@ -292,6 +435,8 @@ class LocalParser {
       t = t.replaceFirst(dari.group(0)!, ' ');
     }
     if (_hasUnresolvedWalletIntent(t)) return null;
+    // Lebih dari satu nominal → bukan satu pengeluaran (lihat [parseMany]).
+    if (amountCount(t) > 1) return null;
     final numeric = _amtRe.firstMatch(t);
     final spoken = numeric == null ? _spokenAmtRe.firstMatch(t) : null;
     final m = numeric ?? spoken;
@@ -299,9 +444,7 @@ class LocalParser {
     final a =
         numeric != null ? _toInt(numeric) : _spokenToInt(spoken!.group(1)!);
     if (a == null || a <= 0) return null;
-    var note = '${t.substring(0, m.start)} ${t.substring(m.end)}'
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
+    var note = _cleanNote('${t.substring(0, m.start)} ${t.substring(m.end)}');
     final cat = categoryFor(note);
     final conf = (cat != 'c_other' || note.isNotEmpty) ? 0.9 : 0.6;
     if (note.isEmpty) note = 'Pengeluaran';

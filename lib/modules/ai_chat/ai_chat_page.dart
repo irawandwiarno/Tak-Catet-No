@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:jatah/app/imports.dart';
@@ -42,12 +43,20 @@ class DraftTx {
 
 class ChatMessage {
   ChatMessage(this.role, this.text,
-      {this.drafts = const [], this.error = false, this.retryText});
+      {this.id,
+      this.drafts = const [],
+      this.error = false,
+      this.retryText,
+      this.replyTo});
   final String role; // user | assistant
   final String text;
+  String? id;
   final List<DraftTx> drafts;
   final bool error;
   final String? retryText;
+
+  /// Kutipan pesan yang dibalas (opsional).
+  final String? replyTo;
 }
 
 int _lev(String a, String b) {
@@ -127,7 +136,15 @@ class ChatController extends GetxController {
     _session = await core.repo.ensureSession();
     final old = await core.repo.lastMessages(_session);
     for (final m in old) {
-      messages.add(ChatMessage(m['role'] as String, m['content'] as String));
+      String? reply;
+      final p = m['payload_json'] as String?;
+      if (p != null) {
+        try {
+          reply = (jsonDecode(p) as Map)['reply'] as String?;
+        } catch (_) {}
+      }
+      messages.add(ChatMessage(m['role'] as String, m['content'] as String,
+          id: m['id'] as String?, replyTo: reply));
     }
     if (messages.isEmpty) {
       messages.add(ChatMessage('assistant',
@@ -177,32 +194,62 @@ class ChatController extends GetxController {
       {List<DraftTx> drafts = const [],
       bool error = false,
       String? retryText}) async {
-    messages.add(ChatMessage('assistant', text,
-        drafts: drafts, error: error, retryText: retryText));
-    await core.repo.saveMessage(_session, 'assistant', text);
+    final m = ChatMessage('assistant', text,
+        drafts: drafts, error: error, retryText: retryText);
+    messages.add(m);
+    m.id = await core.repo.saveMessage(_session, 'assistant', text);
+  }
+
+  // ───────────── Aksi pesan (tekan lama) ─────────────
+
+  /// Pesan yang sedang dibalas (ditampilkan di atas kolom input).
+  final replyTo = Rxn<ChatMessage>();
+
+  void startReply(ChatMessage m) => replyTo.value = m;
+  void cancelReply() => replyTo.value = null;
+
+  Future<void> deleteMessage(ChatMessage m) async {
+    messages.remove(m);
+    if (m.id != null) await core.repo.deleteMessage(m.id!);
+  }
+
+  /// Teks yang dikirim ke AI: sertakan kutipan bila membalas pesan.
+  static String _withQuote(String text, String? quote) {
+    if (quote == null || quote.trim().isEmpty) return text;
+    final q = quote.length > 200 ? '${quote.substring(0, 200)}…' : quote;
+    return 'Membalas pesan: "$q"\n$text';
   }
 
   Future<void> send(String raw) async {
     final text = raw.trim();
     if (text.isEmpty || sending.value) return;
-    messages.add(ChatMessage('user', text));
-    await core.repo.saveMessage(_session, 'user', text);
+    final quote = replyTo.value?.text;
+    replyTo.value = null;
+    final um = ChatMessage('user', text, replyTo: quote);
+    messages.add(um);
+    um.id = await core.repo.saveMessage(_session, 'user', text,
+        payload: quote == null ? null : jsonEncode({'reply': quote}));
     sending.value = true;
     _stopRequested = false;
     try {
-      // 1) Parser lokal: cepat, gratis, offline (§13.5)
-      final parsed = LocalParser.parse(text, _today);
-      if (parsed != null && parsed.confidence >= 0.8) {
-        final d = DraftTx(
-            kind: parsed.kind,
-            amount: parsed.amount,
-            categoryId: parsed.categoryId,
-            date: parsed.date,
-            note: parsed.note,
-            wallet: parsed.wallet,
-            from: parsed.from,
-            to: parsed.to);
-        await _say(_draftSentence(d), drafts: [d]);
+      // 1) Parser lokal: cepat, gratis, offline (§13.5). Hanya untuk kalimat
+      //    pencatatan yang jelas; pertanyaan/pengandaian/rujukan dan balasan
+      //    pesan diserahkan ke AI (butuh konteks).
+      final parsed = quote == null ? LocalParser.parseMany(text, _today) : null;
+      if (parsed != null && parsed.isNotEmpty) {
+        final drafts = [
+          for (final p in parsed)
+            DraftTx(
+                kind: p.kind,
+                amount: p.amount,
+                categoryId: p.categoryId,
+                date: p.date,
+                note: p.note,
+                wallet: p.wallet,
+                from: p.from,
+                to: p.to)
+        ];
+        await _say(_draftsSummary(drafts), drafts: drafts);
         return;
       }
       // 2) Gemini bila diaktifkan & ada key
@@ -221,7 +268,7 @@ class ChatController extends GetxController {
           await _say('Pelan-pelan ya, coba lagi sebentar lagi.');
           return;
         }
-        await _runGemini(text, key);
+        await _runGemini(_withQuote(text, quote), key);
         return;
       }
       // 3) Jawaban lokal dari DB
@@ -278,6 +325,19 @@ class ChatController extends GetxController {
     if (token != null && !token.isCancelled) {
       token.cancel('Dihentikan pengguna');
     }
+  }
+
+  /// Kalimat pengantar draft. Isinya spesifik agar riwayat percakapan yang
+  /// dikirim ke AI tahu apa yang barusan diajukan.
+  String _draftsSummary(List<DraftTx> drafts) {
+    if (drafts.isEmpty) return '';
+    if (drafts.length == 1) return _draftSentence(drafts.first);
+    final total = drafts.fold<int>(0, (a, d) => a + d.amount);
+    final items = drafts
+        .map((d) => '${d.note.isEmpty ? txTypeLabel(d.kind) : d.note} '
+            '${Money.fmt(d.amount)}')
+        .join(', ');
+    return 'Catat ${drafts.length} transaksi: $items (total ${Money.fmt(total)}). Simpan?';
   }
 
   String _draftSentence(DraftTx d) {
@@ -424,11 +484,70 @@ class ChatController extends GetxController {
     return lines.join('\n');
   }
 
-  Set<String> _transactionToolsFor(String text) {
+  /// Riwayat ringkas untuk model: maks 10 pesan terakhir & ±2.400 karakter,
+  /// pesan peran sama yang berurutan digabung (format bergantian user/model).
+  /// Status draft (disimpan/dibatalkan) ikut agar model tahu hasilnya.
+  List<Map<String, String>> _historyFor(List<ChatMessage> previous) {
+    const maxMsgs = 10, maxChars = 2400, perMsg = 400;
+    final picked = <ChatMessage>[];
+    var used = 0;
+    for (var i = previous.length - 1; i >= 0 && picked.length < maxMsgs; i--) {
+      final len = math.min(previous[i].text.length, perMsg);
+      if (used + len > maxChars) break;
+      used += len;
+      picked.insert(0, previous[i]);
+    }
+    final out = <Map<String, String>>[];
+    for (final m in picked) {
+      var t =
+          m.text.length > perMsg ? '${m.text.substring(0, perMsg)}…' : m.text;
+      if (m.replyTo != null) t = _withQuote(t, m.replyTo);
+      if (m.drafts.isNotEmpty) {
+        final states = m.drafts.map((d) => switch (d.state.value) {
+              'saved' => 'disimpan',
+              'cancelled' => 'dibatalkan',
+              'edited' => 'diubah di form',
+              _ => 'menunggu konfirmasi',
+            });
+        t = '$t [draft: ${states.join(', ')}]';
+      }
+      final role = m.role == 'user' ? 'user' : 'model';
+      if (out.isNotEmpty && out.last['role'] == role) {
+        out.last['text'] = '${out.last['text']}\n$t';
+      } else {
+        out.add({'role': role, 'text': t});
+      }
+    }
+    // Gemini: giliran pertama sebaiknya dari user.
+    while (out.isNotEmpty && out.first['role'] == 'model') {
+      out.removeAt(0);
+    }
+    return out;
+  }
+
+  /// Tool yang dikirim ke model untuk pesan ini.
+  /// [afterOffer]: pesan asisten sebelumnya menawarkan/menanyakan sesuatu
+  /// ("Mau aku catat?") → jawaban singkat "iya/oke" boleh membuat draft.
+  Set<String> _transactionToolsFor(String text, {bool afterOffer = false}) {
     final lower = text.toLowerCase();
     final question = RegExp(
             r'(\?|\b(berapa|kapan|apakah|gimana|bagaimana|cukup|bisa|sisa|total|rata|analisis|banding|habis)\b)')
         .hasMatch(lower);
+    // Pengandaian/pertanyaan ("jika beli aquarium 600k cukup sampai kapan")
+    // tidak boleh membuat draft — kecuali perintah eksplisit "catat ...".
+    final hypothetical = LocalParser.isQuestionOrHypothetical(text);
+    final agree = afterOffer &&
+        RegExp(r'^\s*(iya|ya|yap|yup|ok|oke|okay|boleh|gas|lanjut|setuju|betul|bener|siap|catat(kan)?|simpan)\b')
+            .hasMatch(lower);
+    if (agree) {
+      return {
+        'get_spending',
+        'calculate',
+        'create_expense',
+        'create_income',
+        'transfer_money'
+      };
+    }
     final delete = RegExp(r'\b(hapus|delete|batalkan|batal)\b').hasMatch(lower);
     final edit = RegExp(r'\b(edit|ubah|ganti|koreksi)\b').hasMatch(lower);
     final transfer =
@@ -453,9 +572,10 @@ class ChatController extends GetxController {
       // Tool baca selalu tersedia: deklarasinya kecil.
       'get_spending',
       'calculate',
-      if (expense && !history && !income && !transfer) 'create_expense',
-      if (income && !history) 'create_income',
-      if (transfer && !history) 'transfer_money',
+      if (!hypothetical && expense && !history && !income && !transfer)
+        'create_expense',
+      if (!hypothetical && income && !history) 'create_income',
+      if (!hypothetical && transfer && !history) 'transfer_money',
       if (history) 'search_transactions',
       if (delete) 'delete_transaction',
       if (edit) 'edit_transaction',
@@ -464,7 +584,26 @@ class ChatController extends GetxController {
 
   Future<void> _askGemini(
       String text, String key, CancelToken cancelToken) async {
-    final enabledTools = _transactionToolsFor(text);
+    // Pesan user terakhir = pesan saat ini (tanpa kutipan balasan).
+    final allMessages = messages.toList();
+    final currentIndex = allMessages.lastIndexWhere((m) => m.role == 'user');
+    final raw = currentIndex < 0 ? text : allMessages[currentIndex].text;
+    final previous = allMessages
+        .take(currentIndex < 0 ? allMessages.length : currentIndex)
+        .where((m) =>
+            !m.error && !(m.role == 'assistant' && m.text.startsWith('Halo!')))
+        .toList();
+    ChatMessage? lastAssistant;
+    for (final m in previous.reversed) {
+      if (m.role == 'assistant') {
+        lastAssistant = m;
+        break;
+      }
+    }
+    final afterOffer = lastAssistant != null &&
+        (lastAssistant.text.trim().endsWith('?') ||
+            lastAssistant.drafts.isNotEmpty);
+    final enabledTools = _transactionToolsFor(raw, afterOffer: afterOffer);
     final writes = enabledTools.any((t) =>
         t.startsWith('create_') ||
         t == 'transfer_money' ||
@@ -474,6 +613,10 @@ class ChatController extends GetxController {
       'Kamu PUNYA akses data pengguna di DATA KEUANGAN di bawah; jawab saldo/jatah/estimasi langsung dari sana. Jangan bilang tidak tahu saldo.',
       'Untuk hitungan yang tidak ada di data (mis. bertahan berapa hari jika belanja X/hari, target nabung), pakai calculate; jangan hitung di kepala. Tunjukkan rumus singkatnya.',
       'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai get_spending. Jangan mengarang angka.',
+      'Pertanyaan pengandaian ("jika/kalau beli X Rp…, cukup sampai kapan?") BUKAN pencatatan: jawab dengan menghitung (kurangi dari saldo, bandingkan dengan jatah/estimasi); tawarkan mencatat hanya bila pengguna minta.',
+      'Perhatikan riwayat percakapan: rujukan seperti "itu", "yang tadi", "kalau 300k?" mengacu ke pesan sebelumnya.',
+      if (enabledTools.contains('create_expense'))
+        'Bila ada beberapa barang/nominal, panggil create_expense sekali untuk TIAP barang dalam satu giliran.',
       if (writes)
         'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
       if (enabledTools.contains('create_expense'))
@@ -486,25 +629,7 @@ class ChatController extends GetxController {
         'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
       await _snapshot(),
     ].join('\n');
-    final allMessages = messages.toList();
-    final currentIndex =
-        allMessages.lastIndexWhere((m) => m.role == 'user' && m.text == text);
-    final previous = allMessages
-        .take(currentIndex < 0 ? allMessages.length : currentIndex)
-        .where((m) =>
-            !m.error &&
-            !(m.role == 'assistant' && m.text.startsWith('Halo!')) &&
-            !m.text.startsWith('✅'))
-        .toList();
-    final recent =
-        previous.length > 4 ? previous.sublist(previous.length - 4) : previous;
-    final history = [
-      for (final m in recent)
-        {
-          'role': m.role == 'user' ? 'user' : 'model',
-          'text': m.text.length > 200 ? m.text.substring(0, 200) : m.text
-        },
-    ];
+    final history = _historyFor(previous);
     final model = aiModel.value;
     final pending = <DraftTx>[];
     final searchedIds = <String>{};
@@ -518,8 +643,9 @@ class ChatController extends GetxController {
           userText: text,
           cancelToken: cancelToken,
           enabledTools: enabledTools,
+          continueAfterAction: LocalParser.amountCount(raw) > 1,
           onToolCall: (name, args) =>
-              _handleToolCall(name, args, pending, searchedIds, text));
+              _handleToolCall(name, args, pending, searchedIds, raw));
     } on AiCancelledException {
       await _say('Permintaan AI dihentikan.', drafts: pending);
       return;
@@ -529,8 +655,15 @@ class ChatController extends GetxController {
           drafts: pending, error: true);
       return;
     }
+    // Draft dibuat: pakai ringkasan spesifik (bukan kalimat generik) agar
+    // jelas bagi pengguna dan riwayat AI di giliran berikutnya.
+    final creates = pending.where((d) => d.action == 'create').toList();
     await _say(
-        r.reply.isEmpty ? 'Maaf, aku kurang paham. Bisa diulang?' : r.reply,
+        creates.isNotEmpty && creates.length == pending.length
+            ? _draftsSummary(creates)
+            : (r.reply.isEmpty
+                ? 'Maaf, aku kurang paham. Bisa diulang?'
+                : r.reply),
         drafts: pending);
   }
 
@@ -820,17 +953,40 @@ class ChatController extends GetxController {
         wallet: wallet(d['wallet_code']));
   }
 
-  Future<void> confirm(DraftTx d) async {
-    if (d.state.value != 'pending') return;
+  /// Simpan semua draft yang masih menunggu, lalu satu ringkasan.
+  Future<void> confirmAll(List<DraftTx> drafts) async {
+    final todo = drafts.where((d) => d.state.value == 'pending').toList();
+    var ok = 0;
+    for (final d in todo) {
+      if (await confirm(d, announce: false)) {
+        ok++;
+      } else {
+        break; // gagal (mis. dana kurang): pesan sudah ditampilkan
+      }
+    }
+    if (ok == 0) return;
+    final total = todo.take(ok).fold<int>(0, (a, d) => a + d.amount);
+    final sisa = core.pockets
+        .map((p) => '${p.name} ${Money.fmt(p.balance)}')
+        .join(' · ');
+    await _say('✅ $ok transaksi tercatat (${Money.fmt(total)}) · Sisa $sisa');
+  }
+
+  /// Simpan satu draft. [announce]=false: tanpa pesan sukses (dipakai
+  /// [confirmAll]). Mengembalikan true bila tersimpan.
+  Future<bool> confirm(DraftTx d, {bool announce = true}) async {
+    if (d.state.value != 'pending') return false;
     d.state.value = 'saving';
     try {
       if (d.action == 'delete') {
         await core.engine.voidTx(d.targetTxId!, reason: d.reason);
         d.state.value = 'saved';
         await core.refresh(roll: false);
-        await _say(
-            '✅ Transaksi dibatalkan dan dana dikembalikan ke dompet asal.');
-        return;
+        if (announce) {
+          await _say(
+              '✅ Transaksi dibatalkan dan dana dikembalikan ke dompet asal.');
+        }
+        return true;
       }
       final now = DateTime.now();
       final at = dOnly(d.date) == dOnly(now)
@@ -909,20 +1065,23 @@ class ChatController extends GetxController {
         await _say(
             'Dana kurang ${Money.fmt(res.shortage)}. Tambah modal atau ubah nominal dulu.',
             error: true);
-        return;
+        return false;
       }
       d.txId = res.txId;
       d.state.value = 'saved';
       await core.refresh(roll: false);
+      if (!announce) return true;
       final pk = core.pocketOf(target.pocket);
       await _say(d.action == 'edit'
           ? '✅ Pengeluaran diperbarui · Dana transaksi lama sudah dikoreksi.'
           : (d.kind == 'expense' && pk != null
               ? '✅ Tercatat · Sisa ${pk.name} ${Money.fmt(pk.balance)}'
               : '✅ Tercatat'));
+      return true;
     } catch (e) {
       d.state.value = 'pending';
       await _say('Gagal menyimpan: $e', error: true);
+      return false;
     }
   }
 
@@ -1073,22 +1232,51 @@ class _ChatPanelState extends State<ChatPanel> {
           }
           final m = _chat.messages[i];
           final isUser = m.role == 'user';
+          final fg = isUser
+              ? (Theme.of(context).brightness == Brightness.dark
+                  ? const Color(0xFF0B0F14)
+                  : Colors.white)
+              : (m.error ? c.warning : c.textPrimary);
           return Column(
               crossAxisAlignment:
                   isUser ? CrossAxisAlignment.end : CrossAxisAlignment.start,
               children: [
-                _bubble(
-                    c,
-                    Text(m.text,
-                        style: TextStyle(
-                            color: isUser
-                                ? (Theme.of(context).brightness ==
-                                        Brightness.dark
-                                    ? const Color(0xFF0B0F14)
-                                    : Colors.white)
-                                : (m.error ? c.warning : c.textPrimary))),
-                    isUser),
+                GestureDetector(
+                  onLongPress: () => _showMessageActions(m),
+                  child: _bubble(
+                      c,
+                      Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (m.replyTo != null)
+                              _QuoteBox(text: m.replyTo!, color: fg),
+                            Text(m.text, style: TextStyle(color: fg)),
+                          ]),
+                      isUser),
+                ),
                 for (final d in m.drafts) DraftCard(d, _chat),
+                if (m.drafts.length > 1)
+                  Obx(() {
+                    final pending = m.drafts
+                        .where((d) => d.state.value == 'pending')
+                        .length;
+                    if (pending < 2) return const SizedBox.shrink();
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: FilledButton.tonalIcon(
+                        onPressed: _chat.sending.value
+                            ? null
+                            : () => _chat.confirmAll(m.drafts),
+                        icon: const Icon(Icons.done_all_rounded, size: 18),
+                        label: Text('Konfirmasi semua ($pending)'),
+                        style: FilledButton.styleFrom(
+                            minimumSize: const Size(0, 42),
+                            shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12))),
+                      ),
+                    );
+                  }),
                 if (m.retryText != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
@@ -1178,6 +1366,24 @@ class _ChatPanelState extends State<ChatPanel> {
           ],
         ),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
+          // Pesan yang sedang dibalas.
+          Obx(() {
+            final r = _chat.replyTo.value;
+            if (r == null) return const SizedBox.shrink();
+            return Padding(
+              padding: const EdgeInsets.only(top: 8, right: 6),
+              child: Row(children: [
+                Icon(Icons.reply_rounded, size: 16, color: c.accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: _QuoteBox(
+                      text: r.text,
+                      color: c.textSecondary,
+                      onClose: _chat.cancelReply),
+                ),
+              ]),
+            );
+          }),
           TextField(
             controller: _input,
             focusNode: _focus,
@@ -1240,6 +1446,72 @@ class _ChatPanelState extends State<ChatPanel> {
     );
   }
 
+  /// Menu tekan lama pada gelembung chat.
+  Future<void> _showMessageActions(ChatMessage m) async {
+    HapticFeedback.mediumImpact();
+    final isUser = m.role == 'user';
+    final c = AppColors.of(context);
+    Widget item(String id, IconData icon, String label,
+            {bool danger = false}) =>
+        Material(
+          type: MaterialType.transparency,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            leading: Icon(icon, color: danger ? c.danger : c.textSecondary),
+            title: Text(label,
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: danger ? c.danger : c.textPrimary)),
+            onTap: () => Get.back(result: id),
+          ),
+        );
+    final action = await showAppSheet<String>(
+        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      // Pratinjau pesan.
+      Container(
+        padding: const EdgeInsets.all(12),
+        margin: const EdgeInsets.only(bottom: 8),
+        decoration: BoxDecoration(
+            color: c.surfaceAlt, borderRadius: BorderRadius.circular(14)),
+        child: Text(m.text,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13.5, color: c.textSecondary)),
+      ),
+      item('copy', Icons.copy_rounded, 'Salin teks'),
+      item('reply', Icons.reply_rounded, 'Balas'),
+      if (isUser) item('resend', Icons.refresh_rounded, 'Kirim ulang'),
+      if (isUser) item('edit', Icons.edit_outlined, 'Edit & kirim'),
+      if (!isUser && m.drafts.isEmpty)
+        item('ask', Icons.help_outline_rounded, 'Jelaskan lebih rinci'),
+      item('delete', Icons.delete_outline_rounded, 'Hapus pesan', danger: true),
+    ]));
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: m.text));
+        AppToast.info('Teks disalin');
+      case 'reply':
+        _chat.startReply(m);
+        _focus.requestFocus();
+      case 'resend':
+        widget.onActivate?.call();
+        _chat.send(m.text);
+      case 'edit':
+        _input.text = m.text;
+        _input.selection = TextSelection.collapsed(offset: m.text.length);
+        _focus.requestFocus();
+      case 'ask':
+        _chat.startReply(m);
+        _chat.send('Jelaskan lebih rinci');
+      case 'delete':
+        await _chat.deleteMessage(m);
+    }
+  }
+
   Widget _bubble(AppColors c, Widget child, bool user) => Align(
         alignment: user ? Alignment.centerRight : Alignment.centerLeft,
         child: Container(
@@ -1254,6 +1526,47 @@ class _ChatPanelState extends State<ChatPanel> {
           child: child,
         ),
       );
+}
+
+/// Kutipan pesan yang dibalas (di dalam gelembung atau di atas input).
+class _QuoteBox extends StatelessWidget {
+  const _QuoteBox({required this.text, required this.color, this.onClose});
+  final String text;
+  final Color color;
+  final VoidCallback? onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: .10),
+        borderRadius: BorderRadius.circular(10),
+        border: Border(
+            left: BorderSide(color: color.withValues(alpha: .6), width: 3)),
+      ),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Flexible(
+          child: Text(text,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                  fontSize: 12.5, color: color.withValues(alpha: .85))),
+        ),
+        if (onClose != null)
+          InkWell(
+            onTap: onClose,
+            borderRadius: BorderRadius.circular(12),
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Icon(Icons.close_rounded,
+                  size: 16, color: color.withValues(alpha: .7)),
+            ),
+          ),
+      ]),
+    );
+  }
 }
 
 /// Ubah id model jadi label rapi: gemini-3-flash-preview → Gemini 3 Flash Preview.
