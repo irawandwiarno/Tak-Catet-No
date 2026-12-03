@@ -57,7 +57,7 @@ void main() {
     // ── Form pengeluaran: jatah ikut kategori, pilihan manual tidak tertimpa ──
     final e = Get.put(ExpenseController());
     await show(const ExpensePage());
-    expect(find.text('Dibebankan ke'), findsOneWidget);
+    expect(find.text('DIBEBANKAN KE'), findsOneWidget);
     await tester.tap(find.text('Transportasi'));
     await tester.pump();
     expect(e.pocket.value, bensin, reason: 'Transportasi → Bensin');
@@ -78,7 +78,7 @@ void main() {
     // (Kolom nominal sudah tergulir keluar layar oleh ensureVisible.)
     e.setAmount(50000);
     await tester.pump();
-    await tester.tap(find.text('Simpan'));
+    await tester.tap(find.text('Simpan Rp50.000'));
     await frames(10);
     expect(core.pocketOf(kos)!.balance, 1000000 - 50000);
     expect(core.pocketOf(bensin)!.balance, 200000);

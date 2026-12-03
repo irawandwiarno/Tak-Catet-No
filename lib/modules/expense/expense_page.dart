@@ -212,27 +212,37 @@ class ExpenseController extends GetxController {
   }
 
   Future<void> _shortage(int short) async {
-    await Get.dialog(AlertDialog(
-      title: const Text('Dana kurang'),
-      content: Text(
-          'Dana kurang ${Money.fmt(short)}. Tambah modal, pindah dana, atau ubah nominal?'),
-      actions: [
-        TextButton(
-            onPressed: () {
-              Get.back();
-              showAdjustSheet(wallet: 'main', direction: 'in');
-            },
-            child: const Text('Tambah modal')),
-        TextButton(
-            onPressed: () {
-              Get.back();
-              showTransferSheet();
-            },
-            child: const Text('Transfer')),
-        TextButton(
-            onPressed: () => Get.back(), child: const Text('Ubah nominal')),
-      ],
-    ));
+    final c = AppColors.of(Get.context!);
+    final r = await showAppSheet<String>(
+        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('Dana kurang ${Money.fmt(short)}',
+          style: TextStyle(
+              fontSize: 18, fontWeight: FontWeight.w700, color: c.textPrimary)),
+      const SizedBox(height: 4),
+      Text('Saldo dompet yang dipakai tidak cukup untuk pengeluaran ini.',
+          style: TextStyle(fontSize: 13, color: c.textSecondary)),
+      SettingsGroup(children: [
+        SettingsTile(
+            icon: Icons.add_rounded,
+            tint: WalletMeta.main.color,
+            title: 'Tambah modal',
+            subtitle: 'Isi saldo Utama',
+            onTap: () => Get.back(result: 'add')),
+        SettingsTile(
+            icon: Icons.swap_horiz_rounded,
+            tint: WalletMeta.savings.color,
+            title: 'Pindahkan dana',
+            subtitle: 'Transfer dari dompet lain',
+            onTap: () => Get.back(result: 'transfer')),
+        SettingsTile(
+            icon: Icons.edit_outlined,
+            tint: c.textMuted,
+            title: 'Ubah nominal',
+            onTap: () => Get.back()),
+      ]),
+    ]));
+    if (r == 'add') showAdjustSheet(wallet: 'main', direction: 'in');
+    if (r == 'transfer') showTransferSheet();
   }
 }
 
@@ -303,31 +313,81 @@ class ExpensePage extends StatelessWidget {
     final e = Get.find<ExpenseController>();
     final core = e.core;
     final c = AppColors.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final onAccent = dark ? const Color(0xFF0B0F14) : Colors.white;
+
+    Widget label(String t) => Padding(
+          padding: const EdgeInsets.fromLTRB(4, 22, 4, 10),
+          child: Text(t.toUpperCase(),
+              style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: .8,
+                  color: c.textMuted)),
+        );
+
     return Scaffold(
+      backgroundColor: c.bg,
       appBar: AppBar(
+        backgroundColor: c.bg,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
         leading: IconButton(
-            icon: const Icon(Icons.close),
+            icon: const Icon(Icons.close_rounded),
             tooltip: 'Tutup',
             onPressed: () => Get.back()),
         title:
-            Text(e.editTxId != null ? 'Ubah Pengeluaran' : 'Catat Pengeluaran'),
+            Text(e.editTxId != null ? 'Ubah pengeluaran' : 'Catat pengeluaran'),
         actions: [
           Obx(() => e.fromAi.value
-              ? const Padding(
-                  padding: EdgeInsets.only(right: 12),
-                  child: TagBadge('dari AI'))
+              ? Padding(
+                  padding: const EdgeInsets.only(right: 16),
+                  child: Row(children: [
+                    Icon(Icons.auto_awesome_rounded, size: 14, color: c.accent),
+                    const SizedBox(width: 4),
+                    Text('dari AI',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: c.accent)),
+                  ]))
               : const SizedBox.shrink())
         ],
       ),
       body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
           children: [
-            AmountField(
-                controller: e.amountCtrl, onChanged: (v) => e.amount.value = v),
-            const SizedBox(height: 10),
-            QuickChips(
-                values: const [5000, 10000, 15000, 20000, 30000, 50000],
-                onTap: e.setAmount),
+            // ── Nominal besar di tengah ──
+            const SizedBox(height: 8),
+            _HeroAmount(e: e),
+            const SizedBox(height: 12),
+            _AmountPills(onTap: e.setAmount),
+
+            // ── Kategori: ikon bulat ──
+            label('Kategori'),
+            Obx(() {
+              final cats = core.categoriesFor('expense');
+              final sel = e.categoryId.value;
+              return GridView.count(
+                crossAxisCount: 4,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                mainAxisSpacing: 6,
+                crossAxisSpacing: 4,
+                childAspectRatio: .9,
+                children: [
+                  for (final cat in cats)
+                    _CategoryItem(
+                      icon: iconFor(cat['icon'] as String),
+                      color: Color(cat['color'] as int),
+                      name: cat['name'] as String,
+                      selected: sel == cat['id'],
+                      onTap: () => e.setCategory(cat['id'] as String),
+                    ),
+                ],
+              );
+            }),
+
             // ── Jatah yang dibebani (bila lebih dari satu) ──
             Obx(() {
               core.tick.value;
@@ -335,7 +395,7 @@ class ExpensePage extends StatelessWidget {
               return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const SectionHeader('Dibebankan ke'),
+                    label('Dibebankan ke'),
                     PocketPicker(
                       pockets: core.pockets,
                       selected: e.pocket.value,
@@ -343,141 +403,375 @@ class ExpensePage extends StatelessWidget {
                     ),
                   ]);
             }),
-            const SectionHeader('Sumber dana'),
-            Obx(() {
-              final name = e.selectedPocket?.name ?? 'Jatah';
-              return Wrap(spacing: 8, children: [
-                for (final s in {
-                  'auto': 'Auto',
-                  'pocket': core.pockets.length > 1 ? '$name saja' : 'Jatah',
-                  'savings': 'Tabungan',
-                  'main': 'Utama'
-                }.entries)
-                  ChoiceChip(
-                      label: Text(s.value),
-                      selected: e.source.value == s.key,
-                      onSelected: (_) => e.source.value = s.key),
-              ]);
-            }),
-            const SizedBox(height: 8),
+
+            // ── Sumber dana + rincian ──
+            label('Sumber dana'),
+            Obx(() => SegmentedPicker<String>(
+                  value: e.source.value,
+                  onChanged: (v) => e.source.value = v,
+                  labels: {
+                    'auto': 'Auto',
+                    'pocket': core.pockets.length > 1
+                        ? (e.selectedPocket?.name ?? 'Jatah')
+                        : 'Jatah',
+                    'savings': 'Tabungan',
+                    'main': 'Utama',
+                  },
+                  expand: true,
+                )),
+            const SizedBox(height: 10),
             Obx(() {
               core.tick.value;
               e.amount.value;
               e.source.value;
               e.pocket.value;
-              final p = e.preview;
-              if (e.source.value == 'auto' && p == null) {
-                return Text(
-                    'Urutan: ${e.selectedPocket?.name ?? 'Jatah'} → Tabungan → Utama',
-                    style: TextStyle(color: c.textMuted, fontSize: 13));
-              }
-              if (p == null) return const SizedBox.shrink();
-              if (p.isShortage)
-                return Text('Dana kurang ${Money.fmt(p.shortage)}',
-                    style: TextStyle(
-                        color: c.danger, fontWeight: FontWeight.w600));
-              return AllocationBreakdown(
-                  {for (final l in p.legs) l.walletCode: l.amount});
+              return _FundingPreview(e: e);
             }),
-            const SectionHeader('Kategori'),
-            Obx(() {
-              final cats = core.categoriesFor('expense');
-              return GridView.count(
-                crossAxisCount: 4,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: .85,
-                children: [
-                  for (final cat in cats)
-                    InkWell(
-                      borderRadius: BorderRadius.circular(14),
-                      onTap: () => e.setCategory(cat['id'] as String),
-                      child: Container(
-                        decoration: BoxDecoration(
-                            color: e.categoryId.value == cat['id']
-                                ? Color(cat['color'] as int)
-                                    .withValues(alpha: .16)
-                                : c.surface,
-                            border: Border.all(
-                                color: e.categoryId.value == cat['id']
-                                    ? Color(cat['color'] as int)
-                                    : c.border),
-                            borderRadius: BorderRadius.circular(14)),
-                        padding: const EdgeInsets.all(6),
-                        child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(iconFor(cat['icon'] as String),
-                                  color: Color(cat['color'] as int)),
-                              const SizedBox(height: 4),
-                              Text(cat['name'] as String,
-                                  textAlign: TextAlign.center,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 11)),
-                            ]),
-                      ),
+
+            // ── Detail: tanggal & catatan ──
+            label('Detail'),
+            Container(
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: c.border),
+              ),
+              child: Column(children: [
+                Obx(() {
+                  final d = e.date.value;
+                  final today = dOnly(DateTime.now());
+                  final text = d == today
+                      ? 'Hari ini'
+                      : (d == addDays(today, -1) ? 'Kemarin' : fmtDate(d));
+                  return InkWell(
+                    onTap: () => _pickDate(e),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+                      child: Row(children: [
+                        Icon(Icons.calendar_today_rounded,
+                            size: 19, color: c.textMuted),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text('Tanggal',
+                              style: TextStyle(
+                                  fontSize: 15, color: c.textPrimary)),
+                        ),
+                        Text(text,
+                            style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: c.textSecondary)),
+                        Icon(Icons.keyboard_arrow_down_rounded,
+                            color: c.textMuted),
+                      ]),
                     ),
-                ],
-              );
-            }),
-            const SectionHeader('Tanggal'),
-            Obx(() {
-              final d = e.date.value;
-              final today = dOnly(DateTime.now());
-              return Wrap(spacing: 8, children: [
-                ChoiceChip(
-                    label: const Text('Hari ini'),
-                    selected: d == today,
-                    onSelected: (_) => e.date.value = today),
-                ChoiceChip(
-                    label: const Text('Kemarin'),
-                    selected: d == addDays(today, -1),
-                    onSelected: (_) => e.date.value = addDays(today, -1)),
-                ActionChip(
-                    avatar: const Icon(Icons.calendar_today, size: 16),
-                    label: Text(d == today || d == addDays(today, -1)
-                        ? 'Pilih tanggal'
-                        : fmtDate(d)),
-                    onPressed: e.pickDate),
-              ]);
-            }),
-            const SectionHeader('Catatan'),
-            TextField(
-                controller: e.noteCtrl,
-                maxLength: 200,
-                maxLines: 1,
-                decoration: const InputDecoration(
-                    hintText: 'Contoh: makan siang di warung',
-                    counterText: '')),
+                  );
+                }),
+                Divider(height: 1, thickness: 1, color: c.border),
+                TextField(
+                  controller: e.noteCtrl,
+                  maxLength: 200,
+                  maxLines: 1,
+                  textCapitalization: TextCapitalization.sentences,
+                  style: TextStyle(fontSize: 15, color: c.textPrimary),
+                  decoration: InputDecoration(
+                    hintText: 'Catatan (mis. makan siang di warung)',
+                    hintStyle: TextStyle(color: c.textMuted),
+                    counterText: '',
+                    prefixIcon:
+                        Icon(Icons.notes_rounded, size: 20, color: c.textMuted),
+                    filled: false,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                ),
+              ]),
+            ),
           ]),
       bottomNavigationBar: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
           child: Obx(() {
             core.tick.value;
             e.amount.value;
             e.source.value;
             e.pocket.value;
             final ok = e.valid && !e.saving.value;
+            final amt = e.amount.value;
             return Row(children: [
-              if (e.editTxId == null)
-                Expanded(
-                    child: OutlinedButton(
-                        onPressed: ok ? () => e.save(again: true) : null,
-                        child: const Text('Simpan & lagi'))),
-              if (e.editTxId == null) const SizedBox(width: 12),
+              if (e.editTxId == null) ...[
+                TextButton(
+                  onPressed: ok ? () => e.save(again: true) : null,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(0, 52),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    foregroundColor: c.textSecondary,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16)),
+                  ),
+                  child: const Text('Simpan & lagi',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: TextStyle(fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(width: 6),
+              ],
               Expanded(
-                  flex: 2,
-                  child: ElevatedButton(
-                      onPressed: ok ? () => e.save() : null,
-                      child: Text(e.saving.value ? 'Menyimpan…' : 'Simpan'))),
+                child: FilledButton(
+                  onPressed: ok ? () => e.save() : null,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(52),
+                    backgroundColor: c.accent,
+                    foregroundColor: onAccent,
+                    disabledBackgroundColor: c.surfaceAlt,
+                    disabledForegroundColor: c.textMuted,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16)),
+                  ),
+                  child: Text(
+                      e.saving.value
+                          ? 'Menyimpan…'
+                          : (amt < 1 ? 'Simpan' : 'Simpan ${Money.fmt(amt)}'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.w600)),
+                ),
+              ),
             ]);
           }),
         ),
       ),
     );
+  }
+
+  /// Hari ini / Kemarin / pilih tanggal lain.
+  Future<void> _pickDate(ExpenseController e) async {
+    final today = dOnly(DateTime.now());
+    final d = e.date.value;
+    final cur = d == today
+        ? 'today'
+        : (d == addDays(today, -1) ? 'yesterday' : 'other');
+    final r = await showChoiceSheet<String>(
+      title: 'Tanggal',
+      selected: cur,
+      options: [
+        ChoiceOption('today', 'Hari ini', fmtDate(today)),
+        ChoiceOption('yesterday', 'Kemarin', fmtDate(addDays(today, -1))),
+        ChoiceOption(
+            'other', 'Pilih tanggal…', cur == 'other' ? fmtDate(d) : null),
+      ],
+    );
+    if (r == 'today') e.date.value = today;
+    if (r == 'yesterday') e.date.value = addDays(today, -1);
+    if (r == 'other') await e.pickDate();
+  }
+}
+
+/// Input nominal besar di tengah + sisa jatah setelah transaksi.
+class _HeroAmount extends StatelessWidget {
+  const _HeroAmount({required this.e});
+  final ExpenseController e;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    const style = TextStyle(fontSize: 40, fontWeight: FontWeight.w700);
+    return Column(children: [
+      TextField(
+        controller: e.amountCtrl,
+        autofocus: e.amount.value == 0,
+        keyboardType: TextInputType.number,
+        inputFormatters: [ThousandsFormatter()],
+        textAlign: TextAlign.center,
+        style: style.copyWith(color: c.textPrimary, letterSpacing: -.8),
+        decoration: InputDecoration(
+          prefixText: 'Rp ',
+          prefixStyle: style.copyWith(color: c.textMuted),
+          hintText: '0',
+          hintStyle: style.copyWith(color: c.border),
+          filled: false,
+          border: InputBorder.none,
+          enabledBorder: InputBorder.none,
+          focusedBorder: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(vertical: 4),
+        ),
+        onChanged: (s) => e.amount.value = Money.parseDigits(s) ?? 0,
+      ),
+      Obx(() {
+        e.core.tick.value;
+        final pk = e.selectedPocket;
+        final amt = e.amount.value;
+        if (pk == null) return const SizedBox.shrink();
+        final p = e.preview;
+        final fromPocket = p == null || p.isShortage ? 0 : p.amountOf(pk.code);
+        final after = pk.balance - fromPocket;
+        return Text(
+            amt < 1
+                ? 'Sisa ${pk.name} ${Money.fmt(pk.balance)}'
+                : 'Sisa ${pk.name} ${Money.fmt(pk.balance)} → ${Money.fmt(after)}',
+            style: TextStyle(fontSize: 13, color: c.textMuted));
+      }),
+    ]);
+  }
+}
+
+/// Pilihan nominal cepat (pil, bisa digeser).
+class _AmountPills extends StatelessWidget {
+  const _AmountPills({required this.onTap});
+  final ValueChanged<int> onTap;
+  static const _values = [5000, 10000, 15000, 20000, 30000, 50000, 100000];
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return SizedBox(
+      height: 36,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: _values.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 8),
+        itemBuilder: (_, i) => Material(
+          color: c.surfaceAlt,
+          borderRadius: BorderRadius.circular(18),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: () => onTap(_values[i]),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              child: Center(
+                child: Text(Money.short(_values[i]).replaceFirst('Rp', ''),
+                    style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Kategori: ikon dalam lingkaran berwarna + nama.
+class _CategoryItem extends StatelessWidget {
+  const _CategoryItem(
+      {required this.icon,
+      required this.color,
+      required this.name,
+      required this.selected,
+      required this.onTap});
+  final IconData icon;
+  final Color color;
+  final String name;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: onTap,
+      child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 160),
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: selected ? color : color.withValues(alpha: .12),
+            boxShadow: selected
+                ? [
+                    BoxShadow(
+                        color: color.withValues(alpha: .35),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3))
+                  ]
+                : null,
+          ),
+          child: Icon(icon, size: 22, color: selected ? Colors.white : color),
+        ),
+        const SizedBox(height: 6),
+        Text(name,
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                fontSize: 11.5,
+                height: 1.2,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? c.textPrimary : c.textSecondary)),
+      ]),
+    );
+  }
+}
+
+/// Rincian dana yang terpakai, atau peringatan bila kurang.
+class _FundingPreview extends StatelessWidget {
+  const _FundingPreview({required this.e});
+  final ExpenseController e;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final p = e.preview;
+    final name = e.selectedPocket?.name ?? 'Jatah';
+    if (p == null) {
+      return Text(
+          e.source.value == 'auto'
+              ? 'Dipakai berurutan: $name → Tabungan → Utama'
+              : 'Hanya dari ${e.source.value == 'pocket' ? name : WalletMeta.of(e.source.value).name}',
+          style: TextStyle(fontSize: 12.5, color: c.textMuted));
+    }
+    if (p.isShortage) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+            color: c.danger.withValues(alpha: .08),
+            borderRadius: BorderRadius.circular(12)),
+        child: Row(children: [
+          Icon(Icons.error_outline_rounded, size: 18, color: c.danger),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('Dana kurang ${Money.fmt(p.shortage)}',
+                style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: c.danger)),
+          ),
+        ]),
+      );
+    }
+    return Wrap(spacing: 8, runSpacing: 6, children: [
+      for (final l in p.legs)
+        Container(
+          padding: const EdgeInsets.fromLTRB(8, 5, 10, 5),
+          decoration: BoxDecoration(
+              color: WalletMeta.of(l.walletCode).color.withValues(alpha: .10),
+              borderRadius: BorderRadius.circular(10)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                    color: WalletMeta.of(l.walletCode).color,
+                    shape: BoxShape.circle)),
+            const SizedBox(width: 6),
+            Text(WalletMeta.of(l.walletCode).name,
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+            const SizedBox(width: 6),
+            MoneyText(l.amount,
+                style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary)),
+          ]),
+        ),
+    ]);
   }
 }
