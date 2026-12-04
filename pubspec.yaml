@@ -1,7 +1,7 @@
 name: jatah
 description: Jatah - pencatatan keuangan berbasis jatah periode + asisten AI.
 publish_to: 'none'
-version: 1.0.1+1
+version: 1.2.2+3
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -17,11 +17,13 @@ dependencies:
   flutter_secure_storage: ^11.2.0
   file_picker: ^13.4.1
   excel: ^4.0.6
+  # Desktop (Windows/Linux): SQLite via FFI + folder data aplikasi.
+  sqflite_common_ffi: ^2.3.3
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  sqflite_common_ffi: ^2.3.3
   flutter_lints: ^4.0.0
   flutter_launcher_icons: ^0.14.4
 
@@ -34,6 +36,10 @@ flutter_launcher_icons:
   min_sdk_android: 24
   adaptive_icon_background: "#4F46E5"
   adaptive_icon_foreground: "assets/icon/icon_foreground.png"
+  windows:
+    generate: true
+    image_path: "assets/icon/icon.png"
+    icon_size: 256
 
 flutter:
   uses-material-design: true

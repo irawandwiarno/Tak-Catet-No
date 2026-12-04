@@ -26,7 +26,8 @@ class ParsedDraft {
 /// Parser offline (§13.5): regex + keyword map, tanpa API.
 class LocalParser {
   static final _amtRe = RegExp(
-      r'(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)\s*(k|rb|ribu|jt|juta)?(?![a-z0-9])',
+      // Akhiran juga menerima variasi/typo umum: rbu, rebu, jta.
+      r'(\d{1,3}(?:\.\d{3})+|\d+(?:[.,]\d+)?)\s*(k|rb|rbu|rebu|ribu|jt|jta|juta)?(?![a-z0-9])',
       caseSensitive: false);
   static const _spokenNumberWord =
       r'(?:nol|se|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas|belas|puluh|ratus|seratus|ribu|seribu|juta|sejuta)';
@@ -57,7 +58,7 @@ class LocalParser {
       return int.tryParse(n.replaceAll('.', '').replaceAll(',', ''));
     final v = double.tryParse(n.replaceAll(',', '.'));
     if (v == null) return null;
-    final mult = (suf == 'k' || suf == 'rb' || suf == 'ribu') ? 1000 : 1000000;
+    final mult = suf.startsWith('j') ? 1000000 : 1000; // k/rb… vs jt/juta
     return (v * mult).round();
   }
 
@@ -105,11 +106,12 @@ class LocalParser {
     'jatah harian': 'allowance',
   };
   static const _transferWallet =
-      r'(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)';
+      r'(?:(?:rekening|dompet|wallet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)';
 
   static String? _transferWalletCode(String? value) {
-    final name =
-        (value ?? '').replaceFirst(RegExp(r'^(rekening|dompet)\s+'), '').trim();
+    final name = (value ?? '')
+        .replaceFirst(RegExp(r'^(rekening|dompet|wallet)\s+'), '')
+        .trim();
     return _walletAlias[name];
   }
 
@@ -133,7 +135,7 @@ class LocalParser {
     final pocket = explicitPocket(text);
     if (pocket != null) return pocket;
     final pattern = RegExp(
-        r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b');
+        r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet|wallet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b');
     String? wallet;
     for (final match in pattern.allMatches(text.toLowerCase())) {
       wallet = _transferWalletCode(match.group(1));
@@ -267,6 +269,18 @@ class LocalParser {
         .hasMatch(t);
   }
 
+  /// Uang MASUK — bukan pengeluaran walau ada nominal: "nemu uang 50k di
+  /// saku", "dikasih ibu 100k", "refund 20k", "tambahkan 50k ke utama".
+  static final _incomeCue = RegExp(
+      r'\b(nemu|menemukan|ketemu|temukan|dapat|dapet|mendapat(kan)?|dikasih|'
+      r'dikasi|diberi|dikirim(in)?|hadiah|bonus|thr|gaji|gajian|pemasukan|'
+      r'pendapatan|refund|cashback|kembalian|uang masuk|terima(?!\s+kasih)|'
+      r'menerima|top ?up|isi saldo|setor(an)?|tambah(?:kan|in)?\s+(?:saldo|ke)\b)');
+
+  static bool isIncome(String text) =>
+      text.trimLeft().startsWith('+') ||
+      _incomeCue.hasMatch(text.toLowerCase());
+
   /// Jumlah nominal yang disebut ("makan 15k dan galon 22k" → 2).
   static int amountCount(String text) {
     final t = text.toLowerCase();
@@ -320,13 +334,12 @@ class LocalParser {
       return one == null || one.confidence < 0.8 ? null : [one];
     }
     // Multi hanya untuk pengeluaran.
-    if (t.trimLeft().startsWith('+') ||
-        RegExp(r'\b(transfer|trasfer|pindah|gaji|pemasukan)\b').hasMatch(t)) {
+    if (isIncome(t) || RegExp(r'\b(transfer|trasfer|pindah)\b').hasMatch(t)) {
       return null;
     }
     // Dompet yang disebut sekali berlaku untuk semua item.
     final walletRe = RegExp(
-        r'\b(?:dari|pakai|gunakan)\s+(?:(?:rekening|dompet)\s+)?(?:jatah\s+)?([a-z]+(?:\s+harian)?)\b');
+        r'\b(?:dari|pakai|gunakan)\s+(?:(?:rekening|dompet|wallet)\s+)?(?:jatah\s+)?([a-z]+(?:\s+harian)?)\b');
     final wm = walletRe.allMatches(t).toList();
     String? wallet;
     if (wm.length == 1) {
@@ -425,10 +438,36 @@ class LocalParser {
       }
     }
 
+    // income: kalimat uang masuk ("nemu uang 50k di saku, tambahkan ke
+    // utama"). Dompet tujuan = yang disebut, default Utama.
+    if (_incomeCue.hasMatch(t)) {
+      if (amountCount(t) != 1) return null;
+      final a = parseAmount(t);
+      if (a == null || a <= 0) return null;
+      final dest = explicitWallet(t) ?? 'main';
+      var note = t
+          .replaceAll(
+              RegExp(r'\b(?:ke|di)\s+(?:(?:rekening|dompet|wallet)\s+)?'
+                  r'(?:utama|modal|tabungan|jatah(?:\s+harian)?)\b'),
+              ' ')
+          .replaceAll(_amtRe, ' ')
+          .replaceAll(_spokenAmtRe, ' ')
+          .replaceAll(
+              RegExp(r'\b(tambah(kan|in)?|masukkan|masukin|ke|uang)\b'), ' ');
+      note = _cleanNote(note);
+      return ParsedDraft(
+          kind: 'income',
+          amount: a,
+          wallet: dest,
+          date: date,
+          note: note.isEmpty ? 'Pemasukan' : note,
+          confidence: 0.85);
+    }
+
     // expense
     String? wallet;
     final dari = RegExp(
-            r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b')
+            r'\b(?:dari|pakai|gunakan|di|ke)\s+(?:(?:rekening|dompet|wallet)\s+)?(utama|modal|tabungan|jatah(?:\s+harian)?)\b')
         .firstMatch(t);
     if (dari != null) {
       wallet = _transferWalletCode(dari.group(1));

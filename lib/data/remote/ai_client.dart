@@ -11,10 +11,18 @@ class AiReply {
 }
 
 class AiException implements Exception {
-  AiException(this.message, {this.code, this.retryable = false});
+  AiException(this.message,
+      {this.code, this.retryable = false, bool? modelIssue})
+      : modelIssue = modelIssue ??
+            (code != null &&
+                (code == 400 || code == 404 || code == 422 || code >= 500));
   final String message;
   final int? code;
   final bool retryable;
+
+  /// Galat yang kemungkinan besar karena model (tidak ada, menolak
+  /// permintaan, server model error/sibuk) → sarankan ganti model.
+  final bool modelIssue;
   @override
   String toString() => message;
 }
@@ -38,6 +46,11 @@ abstract class AiClient {
     required Set<String> enabledTools,
     required ToolHandler onToolCall,
     bool continueAfterAction = false,
+
+    /// Wajibkan model memanggil tool pada giliran pertama (tidak boleh
+    /// menjawab teks saja). Dipakai saat model mengaku sudah mencatat
+    /// tanpa memanggil tool.
+    bool requireTool = false,
   });
 
   /// Daftar model yang bisa dipakai key ini (sekaligus tes koneksi).
@@ -267,7 +280,9 @@ Never throwAiError(DioException e,
             : (e.type == DioExceptionType.receiveTimeout ||
                     e.type == DioExceptionType.connectionTimeout
                 ? '$provider terlalu lama merespons. Coba lagi.'
-                : 'Tidak bisa terhubung ke asisten (${code ?? e.type.name}).')),
+                : (code != null && code >= 500
+                    ? 'Server $provider error ($code) untuk model "$model".'
+                    : 'Tidak bisa terhubung ke asisten (${code ?? e.type.name}).'))),
     code: code,
     retryable: retryable,
   );

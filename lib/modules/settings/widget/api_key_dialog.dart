@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:jatah/core/theme/app_theme.dart';
 import 'package:jatah/core/widgets/settings_widgets.dart';
+import 'package:jatah/core/widgets/responsive.dart';
 import 'package:jatah/data/remote/ai_client.dart';
 import 'package:jatah/data/remote/ai_config.dart';
 import 'package:jatah/data/remote/ai_provider.dart';
@@ -197,6 +198,8 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
       backgroundColor: c.bg,
       surfaceTintColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      constraints:
+          const BoxConstraints(minWidth: 280, maxWidth: Breakpoints.dialog),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),

@@ -62,4 +62,34 @@ void main() {
     expect(LocalParser.parseMany('makan 15k 20k', today), isNull);
     expect(LocalParser.parse('makan 15k 20k', today), isNull);
   });
+
+  test('Uang masuk bukan pengeluaran walau ada nominal', () {
+    final a = LocalParser.parseMany(
+        'aku menemukan uang di saku celana 50k tambahkan ke wallet utama',
+        today)!;
+    expect(a.single.kind, 'income');
+    expect(a.single.amount, 50000);
+    expect(a.single.wallet, 'main');
+    final b = LocalParser.parseMany('refund shopee 20rb ke tabungan', today)!;
+    expect((b.single.kind, b.single.wallet), ('income', 'savings'));
+    expect(LocalParser.parseMany('dikasih ibu 100k', today)!.single.kind,
+        'income');
+    // "terima kasih" bukan pemasukan.
+    expect(LocalParser.isIncome('terima kasih, makan 10k'), isFalse);
+  });
+
+  test('Transfer tanpa asal/tujuan lengkap tidak ditebak', () {
+    expect(LocalParser.parseMany('trasfer wallet utama 50k', today), isNull);
+    final t = LocalParser.parseMany(
+        'transfer 50k dari wallet utama ke tabungan', today)!;
+    expect((t.single.kind, t.single.from, t.single.to),
+        ('transfer', 'main', 'savings'));
+  });
+
+  test('Akhiran nominal typo tetap terbaca', () {
+    expect(LocalParser.parseAmount('kasih tabungan uang 40rbu'), 40000);
+    expect(LocalParser.parseAmount('15rebu'), 15000);
+    expect(LocalParser.parseAmount('2jta'), 2000000);
+    expect(LocalParser.parseAmount('kode 40rbx'), isNull);
+  });
 }

@@ -5,6 +5,7 @@ export 'package:jatah/app/core_controller.dart';
 export 'package:jatah/core/theme/app_theme.dart';
 export 'package:jatah/core/utils/date_util.dart';
 export 'package:jatah/core/utils/money.dart';
+export 'package:jatah/core/widgets/responsive.dart';
 export 'package:jatah/core/widgets/widgets.dart';
 export 'package:jatah/core/widgets/settings_widgets.dart';
 export 'package:jatah/data/local_parser.dart';

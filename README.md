@@ -18,6 +18,25 @@ Pengaturan Android (`android/app/build.gradle`):
 - `AndroidManifest.xml`: `<uses-permission android:name="android.permission.INTERNET"/>` dan `android:usesCleartextTraffic="false"`
 - Audit minSdk 21 terhadap `flutter_secure_storage` (lihat `docs/adr/0001-minsdk.md`); bila gagal, naikkan ke 23 dan catat di ADR.
 
+### Windows (desktop)
+Butuh mesin Windows 10/11 + Visual Studio 2022 (workload **Desktop development with C++**).
+
+```bash
+flutter config --enable-windows-desktop
+flutter doctor               # pastikan baris "Visual Studio" ✓
+flutter pub get
+flutter run -d windows       # debug
+flutter build windows        # rilis → build/windows/x64/runner/Release/
+```
+
+- Database memakai SQLite via FFI (`sqflite_common_ffi`, library SQLite ikut terbundel otomatis)
+  dan disimpan di `%APPDATA%\com.example\Jatah\jatah.db`.
+- API key disimpan lewat `flutter_secure_storage` (Windows Credential Locker).
+- Bagikan seluruh isi folder `Release/` (exe + dll + `data/`), bukan hanya `.exe`.
+
+Tata letak responsif: lebar ≥ 840 px → navigasi samping + konten dipusatkan (maks 720 px);
+sheet/dialog dibatasi lebarnya; klik kanan = tekan lama. Jendela minimum 360×600.
+
 AI (opsional): isi API key di Pengaturan → Asisten AI, atau build pribadi:
 `flutter run --dart-define=GEMINI_KEY=xxxx`
 

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:jatah/app/core_controller.dart';
 import 'package:jatah/core/theme/app_theme.dart';
+import 'package:jatah/core/widgets/responsive.dart';
 import 'package:jatah/core/utils/money.dart';
 
 /// Nominal yang menghormati mode privasi (blur).
@@ -269,7 +270,8 @@ Future<T?> showAppSheet<T>(Widget child) {
 Future<T?> _bottomSheet<T>(Widget child) => Get.bottomSheet<T>(
       Builder(builder: (ctx) {
         final c = AppColors.of(ctx);
-        return Container(
+        return SheetWidth(
+            child: Container(
           padding: EdgeInsets.fromLTRB(
               20, 12, 20, 20 + MediaQuery.of(ctx).viewInsets.bottom),
           decoration: BoxDecoration(
@@ -295,7 +297,7 @@ Future<T?> _bottomSheet<T>(Widget child) => Get.bottomSheet<T>(
                   ]),
             ),
           ),
-        );
+        ));
       }),
       isScrollControlled: true,
       backgroundColor: Colors.transparent,

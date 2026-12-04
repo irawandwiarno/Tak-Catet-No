@@ -160,8 +160,9 @@ class _BalanceStrip extends StatelessWidget {
                     FittedBox(
                       fit: BoxFit.scaleDown,
                       alignment: Alignment.centerLeft,
+                      // Nominal lengkap: format ringkas (Rp4,9jt) menyembunyikan
+                      // perubahan kecil sehingga saldo tampak tidak ter-update.
                       child: MoneyText(v,
-                          short: true,
                           style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w700,

@@ -7,6 +7,7 @@ import 'package:jatah/domain/engine/jatah_engine.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  AppDatabase.initPlatform();
   final db = await AppDatabase.open();
   final engine = JatahEngine(db);
   final core = Get.put(CoreController(engine), permanent: true);

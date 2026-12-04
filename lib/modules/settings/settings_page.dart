@@ -2,6 +2,7 @@ import 'package:jatah/app/imports.dart';
 import 'package:jatah/data/backup_service.dart';
 import 'package:jatah/data/remote/ai_config.dart';
 import 'package:jatah/data/remote/ai_provider.dart';
+import 'package:jatah/modules/ai_chat/ai_chat_page.dart';
 import 'package:jatah/modules/settings/widget/api_key_dialog.dart';
 
 class SettingsController extends GetxController {
@@ -17,6 +18,8 @@ class SettingsController extends GetxController {
 
   Future<void> load() async {
     aiEnabled.value = (await core.engine.getSetting('ai_enabled')) != 'false';
+    localFirst.value =
+        (await core.engine.getSetting(ChatController.localFirstKey)) == 'true';
     final p = AiProvider.byId(await core.engine.getSetting('ai_provider'));
     providerName.value = p.name;
     hasKey.value = ((await AiConfig.key(p.id)) ?? '').isNotEmpty ||
@@ -27,6 +30,14 @@ class SettingsController extends GetxController {
 
   /// Nama penyedia AI aktif (untuk subjudul di Pengaturan).
   final providerName = AiProvider.gemini.name.obs;
+
+  /// Parser lokal dijalankan sebelum AI (default mati: semua lewat AI).
+  final localFirst = false.obs;
+
+  Future<void> setLocalFirst(bool v) async {
+    localFirst.value = v;
+    await core.engine.setSetting(ChatController.localFirstKey, v.toString());
+  }
 
   Future<void> setAiEnabled(bool v) async {
     aiEnabled.value = v;
@@ -202,6 +213,24 @@ class SettingsPage extends StatelessWidget {
                   enabled: s.aiEnabled.value,
                   onTap: s.editKey,
                 )),
+            Obx(() {
+              final on = s.aiEnabled.value && s.hasKey.value;
+              return SettingsTile(
+                icon: Icons.offline_bolt_outlined,
+                tint: const Color(0xFF10B981),
+                title: 'Parser lokal dulu',
+                subtitle: on
+                    ? (s.localFirst.value
+                        ? 'Kalimat sederhana dicatat tanpa AI (label "Lokal")'
+                        : 'Mati: semua pesan dipahami AI')
+                    : 'Selalu aktif bila AI mati / belum ada API key',
+                enabled: on,
+                trailing: Switch.adaptive(
+                    value: on ? s.localFirst.value : true,
+                    onChanged: on ? s.setLocalFirst : null),
+                onTap: on ? () => s.setLocalFirst(!s.localFirst.value) : null,
+              );
+            }),
             SettingsTile(
               icon: Icons.chat_bubble_outline_rounded,
               tint: const Color(0xFF0EA5E9),
@@ -286,6 +315,8 @@ class _ResetDialogState extends State<_ResetDialog> {
       backgroundColor: c.bg,
       surfaceTintColor: Colors.transparent,
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      constraints:
+          const BoxConstraints(minWidth: 280, maxWidth: Breakpoints.dialog),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),

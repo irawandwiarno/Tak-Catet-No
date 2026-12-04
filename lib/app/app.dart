@@ -1,3 +1,5 @@
+import 'dart:ui' show PointerDeviceKind;
+
 import 'package:jatah/app/imports.dart';
 import 'package:jatah/modules/ai_chat/ai_chat_page.dart';
 import 'package:jatah/modules/expense/expense_page.dart';
@@ -47,6 +49,13 @@ class JatahApp extends StatelessWidget {
       initialRoute: initialRoute,
       defaultTransition: Transition.cupertino,
       transitionDuration: const Duration(milliseconds: 220),
+      // Desktop: daftar horizontal & gestur geser juga bisa digeser mouse.
+      scrollBehavior: const MaterialScrollBehavior().copyWith(dragDevices: {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+      }),
       getPages: [
         GetPage(
             name: AppRoutes.home,
@@ -54,37 +63,40 @@ class JatahApp extends StatelessWidget {
             binding: ShellBinding()),
         GetPage(
             name: AppRoutes.onboarding,
-            page: () => const OnboardingPage(),
+            page: () => const MaxWidth(divider: true, child: OnboardingPage()),
             binding: BindingsBuilder(
                 () => Get.lazyPut(() => OnboardingController()))),
         GetPage(
             name: AppRoutes.expense,
-            page: () => const ExpensePage(),
+            page: () => const MaxWidth(divider: true, child: ExpensePage()),
             fullscreenDialog: true,
             binding:
                 BindingsBuilder(() => Get.lazyPut(() => ExpenseController()))),
         GetPage(
             name: AppRoutes.walletDetail,
-            page: () => const WalletDetailPage(),
+            page: () =>
+                const MaxWidth(divider: true, child: WalletDetailPage()),
             binding: BindingsBuilder(() => Get.lazyPut(() =>
                 WalletDetailController(Get.arguments['code'] as String)))),
         GetPage(
             name: AppRoutes.stats,
-            page: () => const StatsPage(),
+            page: () => const MaxWidth(divider: true, child: StatsPage()),
             binding:
                 BindingsBuilder(() => Get.lazyPut(() => StatsController()))),
         GetPage(
             name: AppRoutes.plan,
-            page: () => const PlanPage(),
+            page: () => const MaxWidth(divider: true, child: PlanPage()),
             binding:
                 BindingsBuilder(() => Get.lazyPut(() => PlanController()))),
         GetPage(
             name: AppRoutes.planEdit,
-            page: () => const PocketEditPage(),
+            page: () => const MaxWidth(divider: true, child: PocketEditPage()),
             binding: BindingsBuilder(() => Get.lazyPut(() =>
                 PocketEditController(
                     (Get.arguments as Map?)?['code'] as String?)))),
-        GetPage(name: AppRoutes.ai, page: () => const AiChatPage()),
+        GetPage(
+            name: AppRoutes.ai,
+            page: () => const MaxWidth(divider: true, child: AiChatPage())),
       ],
     );
   }
@@ -184,6 +196,7 @@ class ShellPage extends StatelessWidget {
                 child: InkWell(
                   onTap: () => Get.toNamed(AppRoutes.expense),
                   onLongPress: _showQuickActions,
+                  onSecondaryTap: _showQuickActions,
                   child: SizedBox.square(
                     dimension: 48,
                     child: Icon(Icons.add, size: 28, color: c.bg),
@@ -194,16 +207,120 @@ class ShellPage extends StatelessWidget {
           ),
         );
 
+    final pages = Obx(() => IndexedStack(
+          index: s.tab.value,
+          children: const [
+            HomePage(),
+            HistoryPage(),
+            WalletsPage(),
+            SettingsPage(),
+          ],
+        ));
+
+    // Layar lebar (desktop/tablet landscape): navigasi samping + kolom konten.
+    if (Breakpoints.isWide(context)) {
+      Widget railItem(
+              int i, IconData icon, IconData activeIcon, String label) =>
+          Obx(() {
+            final on = s.tab.value == i;
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+              child: Material(
+                color:
+                    on ? c.accent.withValues(alpha: .12) : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => s.tab.value = i,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 12),
+                    child: Row(children: [
+                      Icon(on ? activeIcon : icon,
+                          size: 22, color: on ? c.accent : c.textMuted),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: on ? c.accent : c.textSecondary)),
+                      ),
+                    ]),
+                  ),
+                ),
+              ),
+            );
+          });
+
+      return Scaffold(
+        backgroundColor: c.bg,
+        body: SafeArea(
+          child: Row(children: [
+            SizedBox(
+              width: 220,
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(26, 20, 16, 20),
+                      child: Text('Jatah',
+                          style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800,
+                              color: c.textPrimary)),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+                      child: GestureDetector(
+                        onSecondaryTap: _showQuickActions,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                              backgroundColor: c.accent,
+                              foregroundColor: c.bg,
+                              minimumSize: const Size.fromHeight(46),
+                              shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12))),
+                          onPressed: () => Get.toNamed(AppRoutes.expense),
+                          onLongPress: _showQuickActions,
+                          icon: const Icon(Icons.add),
+                          label: const Text('Catat pengeluaran',
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                      ),
+                    ),
+                    railItem(0, Icons.home_outlined, Icons.home, 'Beranda'),
+                    railItem(1, Icons.receipt_long_outlined, Icons.receipt_long,
+                        'Riwayat'),
+                    railItem(2, Icons.account_balance_wallet_outlined,
+                        Icons.account_balance_wallet, 'Dompet'),
+                    railItem(3, Icons.settings_outlined, Icons.settings,
+                        'Pengaturan'),
+                    const Spacer(),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                      child: TextButton.icon(
+                        style: TextButton.styleFrom(
+                            alignment: Alignment.centerLeft,
+                            foregroundColor: c.textSecondary),
+                        onPressed: _showQuickActions,
+                        icon: const Icon(Icons.more_horiz),
+                        label: const Text('Aksi lain',
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
+                    ),
+                  ]),
+            ),
+            VerticalDivider(width: 1, thickness: 1, color: c.border),
+            Expanded(child: MaxWidth(child: pages)),
+          ]),
+        ),
+      );
+    }
+
     return Scaffold(
-      body: Obx(() => IndexedStack(
-            index: s.tab.value,
-            children: [
-              const HomePage(),
-              const HistoryPage(),
-              const WalletsPage(),
-              const SettingsPage(),
-            ],
-          )),
+      body: pages,
       // Mode chat di Beranda: sembunyikan nav agar chat lebih lega.
       bottomNavigationBar: Obx(() => AnimatedSize(
             duration: const Duration(milliseconds: 260),

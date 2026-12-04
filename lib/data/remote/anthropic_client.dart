@@ -55,6 +55,7 @@ class AnthropicClient implements AiClient {
     required Set<String> enabledTools,
     required ToolHandler onToolCall,
     bool continueAfterAction = false,
+    bool requireTool = false,
   }) async {
     // Riwayat sudah bergantian user/model; pesan berperan sama digabung.
     final messages = <Map<String, dynamic>>[];
@@ -95,6 +96,8 @@ class AnthropicClient implements AiClient {
             'system': systemPrompt,
             'messages': messages,
             if (tools.isNotEmpty) 'tools': tools,
+            if (requireTool && toolTurns == 0 && tools.isNotEmpty)
+              'tool_choice': {'type': 'any'},
             // Chat singkat: effort rendah cukup & hemat token.
             if (_supportsEffort(model)) 'output_config': {'effort': 'low'},
             if (fallback) 'fallbacks': 'default',
@@ -119,7 +122,8 @@ class AnthropicClient implements AiClient {
             if (b is Map && b['type'] == 'tool_use') b
         ];
         if (tools.isEmpty && calls.isNotEmpty) {
-          throw AiException('Asisten meminta aksi yang tidak tersedia.');
+          throw AiException('Asisten meminta aksi yang tidak tersedia.',
+              retryable: true, modelIssue: true);
         }
         if (calls.isEmpty) {
           final text = content
@@ -130,12 +134,14 @@ class AnthropicClient implements AiClient {
               .join('\n')
               .trim();
           if (text.isEmpty && stop == 'max_tokens') {
-            throw AiException('Jawaban terpotong. Coba lagi.', retryable: true);
+            throw AiException('Jawaban terpotong. Coba lagi.',
+                retryable: true, modelIssue: true);
           }
           return AiReply(reply: text);
         }
         if (toolTurns >= 4) {
-          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.');
+          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.',
+              retryable: true, modelIssue: true);
         }
         // Kirim balik giliran asisten apa adanya (termasuk blok thinking).
         messages.add({'role': 'assistant', 'content': content});

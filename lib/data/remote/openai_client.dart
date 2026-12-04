@@ -36,6 +36,7 @@ class OpenAiClient implements AiClient {
     required Set<String> enabledTools,
     required ToolHandler onToolCall,
     bool continueAfterAction = false,
+    bool requireTool = false,
   }) async {
     _checkBase();
     final messages = <Map<String, dynamic>>[
@@ -69,6 +70,8 @@ class OpenAiClient implements AiClient {
             'model': model,
             'messages': messages,
             if (tools.isNotEmpty) 'tools': tools,
+            if (requireTool && toolTurns == 0 && tools.isNotEmpty)
+              'tool_choice': 'required',
             'temperature': 0.2,
             'max_tokens': 1024,
           },
@@ -87,13 +90,15 @@ class OpenAiClient implements AiClient {
             .whereType<Map>()
             .toList();
         if (tools.isEmpty && calls.isNotEmpty) {
-          throw AiException('Asisten meminta aksi yang tidak tersedia.');
+          throw AiException('Asisten meminta aksi yang tidak tersedia.',
+              retryable: true, modelIssue: true);
         }
         if (calls.isEmpty) {
           return AiReply(reply: ((msg['content'] as String?) ?? '').trim());
         }
         if (toolTurns >= 4) {
-          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.');
+          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.',
+              retryable: true, modelIssue: true);
         }
         // Giliran asisten dikirim balik (tanpa reasoning_content: beberapa
         // penyedia menolaknya di input).

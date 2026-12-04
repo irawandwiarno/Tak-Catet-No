@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -23,8 +24,12 @@ class DraftTx {
       this.pocket,
       this.action = 'create',
       this.targetTxId,
-      this.reason});
+      this.reason,
+      this.source = 'ai'});
   final String kind; // expense | income | transfer
+
+  /// Asal draft: 'ai' (model) atau 'local' (parser offline di perangkat).
+  final String source;
   final int amount;
   String? categoryId;
   final DateTime date;
@@ -49,6 +54,7 @@ class ChatMessage {
       this.drafts = const [],
       this.error = false,
       this.retryText,
+      this.suggestModel = false,
       this.replyTo});
   final String role; // user | assistant
   final String text;
@@ -56,6 +62,9 @@ class ChatMessage {
   final List<DraftTx> drafts;
   final bool error;
   final String? retryText;
+
+  /// Galat kemungkinan dari model → tampilkan tombol "Ganti model".
+  final bool suggestModel;
 
   /// Kutipan pesan yang dibalas (opsional).
   final String? replyTo;
@@ -83,6 +92,33 @@ class ChatController extends GetxController {
   final core = Get.find<CoreController>();
   final messages = <ChatMessage>[].obs;
   final sending = false.obs;
+
+  /// Langkah proses yang sedang berjalan (untuk indikator "berpikir").
+  /// Elemen terakhir = langkah aktif; sebelumnya = sudah selesai.
+  final steps = <String>[].obs;
+
+  /// Kapan proses dimulai (untuk penghitung waktu di indikator).
+  DateTime? stepsSince;
+
+  void _step(String label) {
+    if (steps.isEmpty || steps.last != label) steps.add(label);
+  }
+
+  void _resetSteps(String first) {
+    stepsSince = DateTime.now();
+    steps.assignAll([first]);
+  }
+
+  static const _toolStepLabels = {
+    'calculate': 'Menghitung',
+    'get_spending': 'Melihat data pengeluaran',
+    'create_expense': 'Menyiapkan draft pengeluaran',
+    'create_income': 'Menyiapkan draft pemasukan',
+    'transfer_money': 'Menyiapkan draft transfer',
+    'search_transactions': 'Mencari transaksi',
+    'delete_transaction': 'Menyiapkan pembatalan',
+    'edit_transaction': 'Menyiapkan perubahan',
+  };
   CancelToken? _requestToken;
   bool _stopRequested = false;
   String _session = 'default';
@@ -102,7 +138,12 @@ class ChatController extends GetxController {
   static String _modelKey(String provider) =>
       provider == 'gemini' ? 'ai_model' : 'ai_model:$provider';
 
+  /// Pengganti klien AI untuk test.
+  @visibleForTesting
+  AiClient? clientOverride;
+
   AiClient get _client =>
+      clientOverride ??
       AiClient.of(provider.value, baseUrl: customBaseUrl.value);
 
   Future<void> _loadModelSetting() async {
@@ -233,9 +274,13 @@ class ChatController extends GetxController {
   Future<void> _say(String text,
       {List<DraftTx> drafts = const [],
       bool error = false,
-      String? retryText}) async {
+      String? retryText,
+      bool suggestModel = false}) async {
     final m = ChatMessage('assistant', text,
-        drafts: drafts, error: error, retryText: retryText);
+        drafts: drafts,
+        error: error,
+        retryText: retryText,
+        suggestModel: suggestModel);
     messages.add(m);
     m.id = await core.repo.saveMessage(_session, 'assistant', text);
   }
@@ -271,53 +316,89 @@ class ChatController extends GetxController {
         payload: quote == null ? null : jsonEncode({'reply': quote}));
     sending.value = true;
     _stopRequested = false;
+    _resetSteps('Membaca pesan');
     try {
-      // 1) Parser lokal: cepat, gratis, offline (§13.5). Hanya untuk kalimat
-      //    pencatatan yang jelas; pertanyaan/pengandaian/rujukan dan balasan
-      //    pesan diserahkan ke AI (butuh konteks).
-      final parsed = quote == null ? LocalParser.parseMany(text, _today) : null;
-      if (parsed != null && parsed.isNotEmpty) {
-        final drafts = [
-          for (final p in parsed)
-            DraftTx(
-                kind: p.kind,
-                amount: p.amount,
-                categoryId: p.categoryId,
-                date: p.date,
-                note: p.note,
-                wallet: p.wallet,
-                from: p.from,
-                to: p.to)
-        ];
-        await _say(_draftsSummary(drafts), drafts: drafts);
-        return;
-      }
-      // 2) AI (penyedia aktif) bila diaktifkan & ada key
       final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
       final key = await _activeKey();
-
-      debugPrint('AI enabled=$enabled, provider=${provider.value.id}, '
-          'adaKey=${key != null}');
+      final aiReady = enabled && key != null;
+      // Parser lokal hanya jalan bila AI tidak tersedia, atau pengguna
+      // menyalakan "Parser lokal dulu". Dengan AI, maksud kalimat ("nemu
+      // uang 50k", "transfer 50k ke tabungan") dipahami model, bukan regex.
+      final localFirst =
+          (await core.engine.getSetting(localFirstKey)) == 'true';
+      debugPrint('AI ready=$aiReady (enabled=$enabled, '
+          'provider=${provider.value.id}), localFirst=$localFirst');
+      if (quote == null && (!aiReady || localFirst)) {
+        if (await _recordLocally(text)) return;
+      }
       if (_stopRequested) {
         await _say('Permintaan AI dihentikan.');
         return;
       }
-      if (enabled && key != null) {
+      if (aiReady) {
         if (_lastCall != null &&
-            DateTime.now().difference(_lastCall!).inMilliseconds < 5000) {
-          await _say('Pelan-pelan ya, coba lagi sebentar lagi.');
+            DateTime.now().difference(_lastCall!).inMilliseconds < 1500) {
+          await _say('Pelan-pelan ya, coba lagi sebentar lagi.',
+              retryText: _withQuote(text, quote));
           return;
         }
         await _runAi(_withQuote(text, quote), key);
         return;
       }
-      // 3) Jawaban lokal dari DB
+      // Tanpa AI: jawaban lokal dari DB, atau petunjuk format bila ada
+      // nominal tapi maksudnya tidak dikenali (jangan menebak pengeluaran).
+      if (LocalParser.parseAmount(text) != null &&
+          !LocalParser.isQuestionOrHypothetical(text)) {
+        await _say('Aku belum yakin maksudnya. Coba tulis seperti: '
+            '"makan 15k", "+50k ke utama" (pemasukan), atau '
+            '"transfer 50k dari utama ke tabungan".');
+        return;
+      }
       await _say(await _localAnswer(text));
     } catch (e) {
-      await _say('Maaf, ada kendala: $e', error: true);
+      await _say('Maaf, ada kendala: $e', error: true, retryText: text);
     } finally {
       _requestToken = null;
       sending.value = false;
+      steps.clear();
+    }
+  }
+
+  /// Setting: parser lokal dijalankan sebelum AI (default mati bila ada AI).
+  static const localFirstKey = 'local_parser_first';
+
+  /// Catat lewat parser lokal. False bila kalimat tidak dikenali.
+  Future<bool> _recordLocally(String text) async {
+    final parsed = LocalParser.parseMany(text, _today);
+    if (parsed == null || parsed.isEmpty) return false;
+    final drafts = [
+      for (final p in parsed)
+        DraftTx(
+            kind: p.kind,
+            amount: p.amount,
+            categoryId: p.categoryId,
+            date: p.date,
+            note: p.note,
+            wallet: p.wallet,
+            from: p.from,
+            to: p.to,
+            source: 'local')
+    ];
+    await _say(_draftsSummary(drafts), drafts: drafts);
+    return true;
+  }
+
+  /// Bisakah [text] dicatat parser lokal? (tombol cadangan saat AI gagal)
+  bool canRecordLocally(String text) {
+    final p = LocalParser.parseMany(text, _today);
+    return p != null && p.isNotEmpty;
+  }
+
+  /// Tombol "Catat lokal" pada pesan galat AI.
+  Future<void> recordLocally(String text) async {
+    if (sending.value) return;
+    if (!await _recordLocally(text)) {
+      await _say('Parser lokal tidak mengenali kalimat itu.');
     }
   }
 
@@ -325,6 +406,7 @@ class ChatController extends GetxController {
     if (sending.value) return;
     sending.value = true;
     _stopRequested = false;
+    _resetSteps('Mencoba lagi');
     try {
       final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
       final key = await _activeKey();
@@ -338,11 +420,13 @@ class ChatController extends GetxController {
     } finally {
       _requestToken = null;
       sending.value = false;
+      steps.clear();
     }
   }
 
   Future<void> _runAi(String text, String key) async {
     _lastCall = DateTime.now();
+    _step('Bertanya ke ${provider.value.name} · ${aiModel.value}');
     final cancelToken = CancelToken();
     _requestToken = cancelToken;
     try {
@@ -351,7 +435,13 @@ class ChatController extends GetxController {
       await _say('Permintaan AI dihentikan.');
     } on AiException catch (e) {
       debugPrint('AI (${provider.value.id}) gagal: ${e.message}');
-      await _say(e.message, error: true, retryText: e.retryable ? text : null);
+      await _say(
+          e.modelIssue
+              ? '${e.message} Coba lagi, atau ganti model bila terus gagal.'
+              : e.message,
+          error: true,
+          retryText: text,
+          suggestModel: e.modelIssue);
     } catch (e) {
       await _say('Maaf, ada kendala: $e', error: true, retryText: text);
     } finally {
@@ -568,14 +658,31 @@ class ChatController extends GetxController {
   /// Tool yang dikirim ke model untuk pesan ini.
   /// [afterOffer]: pesan asisten sebelumnya menawarkan/menanyakan sesuatu
   /// ("Mau aku catat?") → jawaban singkat "iya/oke" boleh membuat draft.
-  Set<String> _transactionToolsFor(String text, {bool afterOffer = false}) {
+  @visibleForTesting
+  Set<String> transactionToolsFor(String text, {bool afterOffer = false}) {
     final lower = text.toLowerCase();
     final question = RegExp(
             r'(\?|\b(berapa|kapan|apakah|gimana|bagaimana|cukup|bisa|sisa|total|rata|analisis|banding|habis)\b)')
         .hasMatch(lower);
     // Pengandaian/pertanyaan ("jika beli aquarium 600k cukup sampai kapan")
-    // tidak boleh membuat draft — kecuali perintah eksplisit "catat ...".
-    final hypothetical = LocalParser.isQuestionOrHypothetical(text);
+    // tidak diberi tool catat. Kata keinginan ("mau", "pengen") TIDAK
+    // dihitung: "aku mau kamu kasih tabungan 40rb" adalah perintah. Lebih
+    // baik tool tersedia (draft tetap butuh konfirmasi) daripada model
+    // tanpa tool mengarang "silakan tekan Simpan".
+    final conditional = RegExp(
+            r'\b(jika|jikalau|kalau|kalo|klo|seandainya|andai(kan)?|misal(nya)?|'
+            r'simulasi(kan)?|estimasi|perkiraan|kira[- ]kira)\b')
+        .hasMatch(lower);
+    final command = RegExp(
+            r'\b(catat(kan)?|simpan|tolong|kasih|beri(kan)?|isi(kan|in)?|'
+            r'tambah(kan|in)?|masuk(kan|in)?|pindah(kan|in)?|transfer|trasfer|'
+            r'kirim(kan|in)?|setor(kan|in)?|tarik|ambil)\b')
+        .hasMatch(lower);
+    final explicitRecord =
+        RegExp(r'^\s*(tolong\s+)?(catat|catatkan|simpan|input)\b')
+            .hasMatch(lower);
+    final hypothetical =
+        (conditional && !explicitRecord) || (question && !command);
     final agree = afterOffer &&
         RegExp(r'^\s*(iya|ya|yap|yup|ok|oke|okay|boleh|gas|lanjut|setuju|betul|bener|siap|catat(kan)?|simpan)\b')
             .hasMatch(lower);
@@ -589,12 +696,11 @@ class ChatController extends GetxController {
       };
     }
     final delete = RegExp(r'\b(hapus|delete|batalkan|batal)\b').hasMatch(lower);
+    final hasAmount = LocalParser.parseAmount(text) != null;
     final edit = RegExp(r'\b(edit|ubah|ganti|koreksi)\b').hasMatch(lower);
     final transfer =
         RegExp(r'\b(transfer|trasfer|pindah(kan)?)\b').hasMatch(lower);
-    final income = lower.trimLeft().startsWith('+') ||
-        RegExp(r'\b(pemasukan|gaji|gajian|pendapatan|terima uang|dapat uang)\b')
-            .hasMatch(lower);
+    final income = LocalParser.isIncome(text);
     final expense =
         RegExp(r'\b(cat(at|atkan)?|makan|minum|jajan|kopi|bensin|beli|belanja|bayar)\b')
                 .hasMatch(lower) ||
@@ -608,14 +714,17 @@ class ChatController extends GetxController {
             !income &&
             !transfer &&
             RegExp(r'\b(riwayat|transaksi|cari|terakhir)\b').hasMatch(lower));
+    // Ada niat mencatat → beri KETIGA tool catat; model yang memilih jenis
+    // dari maksud kalimat. Angka saja tidak otomatis berarti pengeluaran
+    // ("nemu uang 50k, tambahkan ke utama" = pemasukan).
+    final record = !hypothetical &&
+        !history &&
+        (hasAmount || expense || income || transfer);
     return {
       // Tool baca selalu tersedia: deklarasinya kecil.
       'get_spending',
       'calculate',
-      if (!hypothetical && expense && !history && !income && !transfer)
-        'create_expense',
-      if (!hypothetical && income && !history) 'create_income',
-      if (!hypothetical && transfer && !history) 'transfer_money',
+      if (record) ...{'create_expense', 'create_income', 'transfer_money'},
       if (history) 'search_transactions',
       if (delete) 'delete_transaction',
       if (edit) 'edit_transaction',
@@ -642,42 +751,52 @@ class ChatController extends GetxController {
     final afterOffer = lastAssistant != null &&
         (lastAssistant.text.trim().endsWith('?') ||
             lastAssistant.drafts.isNotEmpty);
-    final enabledTools = _transactionToolsFor(raw, afterOffer: afterOffer);
-    final writes = enabledTools.any((t) =>
-        t.startsWith('create_') ||
-        t == 'transfer_money' ||
-        t == 'search_transactions');
-    final system = [
-      'Kamu Asisten Jatah, asisten keuangan pribadi. Bahasa Indonesia, singkat, ramah, maks 4 kalimat. Format uang Rp1.500.000.',
-      'Kamu PUNYA akses data pengguna di DATA KEUANGAN di bawah; jawab saldo/jatah/estimasi langsung dari sana. Jangan bilang tidak tahu saldo.',
-      'Untuk hitungan yang tidak ada di data (mis. bertahan berapa hari jika belanja X/hari, target nabung), pakai calculate; jangan hitung di kepala. Tunjukkan rumus singkatnya.',
-      'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai get_spending. Jangan mengarang angka.',
-      'Pertanyaan pengandaian ("jika/kalau beli X Rp…, cukup sampai kapan?") BUKAN pencatatan: jawab dengan menghitung (kurangi dari saldo, bandingkan dengan jatah/estimasi); tawarkan mencatat hanya bila pengguna minta.',
-      'Perhatikan riwayat percakapan: rujukan seperti "itu", "yang tadi", "kalau 300k?" mengacu ke pesan sebelumnya.',
-      if (enabledTools.contains('create_expense'))
-        'Bila ada beberapa barang/nominal, panggil create_expense sekali untuk TIAP barang dalam satu giliran.',
-      if (writes)
-        'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
-      if (enabledTools.contains('create_expense'))
-        'Pengeluaran: wallet_code auto (jatah→Tabungan→Utama) kecuali dompet disebut. '
-            '${core.pockets.length > 1 ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
-            'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
-      if (core.pockets.length > 1 &&
-          enabledTools
-              .any((t) => t == 'transfer_money' || t == 'create_income'))
-        'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
-      await _snapshot(),
-    ].join('\n');
+    final enabledTools = transactionToolsFor(raw, afterOffer: afterOffer);
+    final snapshot = await _snapshot();
+    String systemFor(Set<String> enabledTools) {
+      final writes = enabledTools.any((t) =>
+          t.startsWith('create_') ||
+          t == 'transfer_money' ||
+          t == 'search_transactions');
+      return [
+        'Kamu Asisten Jatah, asisten keuangan pribadi. Bahasa Indonesia, singkat, ramah, maks 4 kalimat. Format uang Rp1.500.000.',
+        'Kamu PUNYA akses data pengguna di DATA KEUANGAN di bawah; jawab saldo/jatah/estimasi langsung dari sana. Jangan bilang tidak tahu saldo.',
+        'Untuk hitungan yang tidak ada di data (mis. bertahan berapa hari jika belanja X/hari, target nabung), pakai calculate; jangan hitung di kepala. Tunjukkan rumus singkatnya.',
+        'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai get_spending. Jangan mengarang angka.',
+        'Pertanyaan pengandaian ("jika/kalau beli X Rp…, cukup sampai kapan?") BUKAN pencatatan: jawab dengan menghitung (kurangi dari saldo, bandingkan dengan jatah/estimasi); tawarkan mencatat hanya bila pengguna minta.',
+        'Perhatikan riwayat percakapan: rujukan seperti "itu", "yang tadi", "kalau 300k?" mengacu ke pesan sebelumnya.',
+        if (enabledTools.contains('create_expense'))
+          'Tentukan jenis dari MAKSUD kalimat, bukan dari adanya angka: uang masuk (gaji, bonus, nemu/menemukan uang, dikasih, hadiah, refund, kembalian, "tambahkan ke dompet X") → create_income; memindahkan uang antar dompet → transfer_money; membeli/membayar sesuatu → create_expense. '
+              'Bila transfer tanpa dompet asal/tujuan yang jelas, atau jenisnya ambigu, tanyakan dulu; jangan membuat draft.',
+        if (enabledTools.contains('create_expense'))
+          'Bila ada beberapa barang/nominal, panggil create_expense sekali untuk TIAP barang dalam satu giliran.',
+        if (writes)
+          'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
+        'Kamu TIDAK bisa menyimpan transaksi sendiri: transaksi baru hanya bisa diajukan lewat tool, lalu tersimpan setelah pengguna menekan Simpan di kartu. '
+            'Jangan pernah menulis "berhasil dicatat", "sudah ditambahkan", "saldo sekarang …", "ini drafnya", atau "tekan Simpan" tanpa memanggil tool — kartu konfirmasi HANYA muncul bila kamu memanggil tool. '
+            'Bila pengguna menyetujui tawaranmu ("ya", "oke") atau menanyakan kartu yang tidak muncul, panggil tool-nya sekarang.',
+        if (enabledTools.contains('create_expense'))
+          'Pengeluaran: wallet_code auto (jatah→Tabungan→Utama) kecuali dompet disebut. '
+              '${core.pockets.length > 1 ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
+              'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
+        if (core.pockets.length > 1 &&
+            enabledTools
+                .any((t) => t == 'transfer_money' || t == 'create_income'))
+          'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
+        snapshot,
+      ].join('\n');
+    }
+
     final history = _historyFor(previous);
     final model = aiModel.value;
     final pending = <DraftTx>[];
     final searchedIds = <String>{};
-    late final AiReply r;
+    AiReply r;
     try {
       r = await _client.ask(
           apiKey: key,
           model: model,
-          systemPrompt: system,
+          systemPrompt: systemFor(enabledTools),
           history: history,
           userText: text,
           cancelToken: cancelToken,
@@ -694,6 +813,54 @@ class ChatController extends GetxController {
           drafts: pending, error: true);
       return;
     }
+    // Model mengaku sudah mencatat tanpa memanggil tool → tidak ada yang
+    // tersimpan. Minta ulang sekali dengan tool catat WAJIB dipanggil.
+    // Niat mencatat bisa datang dari konteks ("Ya", "Mana?" setelah
+    // tawaran transfer), jadi cek juga nominal di pesan-pesan sebelumnya.
+    final hypothetical = LocalParser.isQuestionOrHypothetical(raw);
+    final contextHasAmount = LocalParser.parseAmount(raw) != null ||
+        // Model menyebut nominal di klaimnya sendiri ("draf Rp40.000 …").
+        LocalParser.parseAmount(r.reply) != null ||
+        previous.reversed
+            .take(6)
+            .any((m) => LocalParser.parseAmount(m.text) != null);
+    final falseClaim =
+        claimsDraft(r.reply) || (claimsBalanceChange(r.reply) && !hypothetical);
+    if (pending.isEmpty && falseClaim && contextHasAmount) {
+      debugPrint('AI mengaku mencatat tanpa tool; minta ulang (tool wajib).');
+      _step('Memastikan draft benar-benar dibuat');
+      const recordTools = {'create_expense', 'create_income', 'transfer_money'};
+      try {
+        r = await _client.ask(
+            apiKey: key,
+            model: model,
+            systemPrompt: systemFor(recordTools),
+            history: history,
+            userText: text,
+            cancelToken: cancelToken,
+            enabledTools: recordTools,
+            requireTool: true,
+            continueAfterAction: LocalParser.amountCount(raw) > 1,
+            onToolCall: (name, args) =>
+                _handleToolCall(name, args, pending, searchedIds, raw));
+      } on AiCancelledException {
+        await _say('Permintaan AI dihentikan.', drafts: pending);
+        return;
+      } on AiException catch (e) {
+        debugPrint('Minta ulang gagal: ${e.message}');
+      }
+      if (pending.isEmpty) {
+        // Tetap tanpa draft: jangan tampilkan klaim palsu.
+        if (await _recordLocally(raw)) return;
+        await _say(
+            'AI menjawab seolah sudah mencatat, tapi tidak membuat draft — '
+            'belum ada yang tersimpan. Coba lagi atau ganti model.',
+            error: true,
+            retryText: text,
+            suggestModel: true);
+        return;
+      }
+    }
     // Draft dibuat: pakai ringkasan spesifik (bukan kalimat generik) agar
     // jelas bagi pengguna dan riwayat AI di giliran berikutnya.
     final creates = pending.where((d) => d.action == 'create').toList();
@@ -706,12 +873,37 @@ class ChatController extends GetxController {
         drafts: pending);
   }
 
+  /// Balasan yang mengklaim transaksi sudah tersimpan, atau draft/kartu
+  /// konfirmasi sudah dibuat ("ini draf transfer…, tekan Simpan").
+  @visibleForTesting
+  static bool claimsDraft(String reply) => RegExp(
+          r'\b(berhasil|sudah|telah|sukses)\s+(aku\s+|saya\s+)?(di)?(catat|simpan|tambah|masuk|transfer|pindah|buat)(kan)?\b|'
+          r'\b(tercatat|tersimpan|ditambahkan)\b|'
+          r'\btekan\s+(tombol\s+)?simpan\b|'
+          r'\b(ini|berikut)\s+(adalah\s+)?draf|'
+          r'\bdraf\w*\s+(\S+\s+){0,8}?(siap|sudah|telah|berikut|di\s?bawah|muncul)\b|'
+          r'\bkartu\s+(\S+\s+){0,4}?(di\s?bawah|yang\s+muncul|konfirmasi)\b')
+      .hasMatch(reply.toLowerCase());
+
+  /// Balasan yang menyatakan saldo/jatah berubah ("jatah Anda menjadi …").
+  /// Wajar untuk jawaban pengandaian, jadi hanya dipakai bila pesan
+  /// pengguna bukan pertanyaan/pengandaian.
+  @visibleForTesting
+  static bool claimsBalanceChange(String reply) => RegExp(
+          r'\b(saldo|jatah|tabungan|utama)\b[^.]{0,40}\b(sekarang|menjadi|jadi|bertambah|berkurang)\b')
+      .hasMatch(reply.toLowerCase());
+
+  @visibleForTesting
+  static bool claimsRecorded(String reply) =>
+      claimsDraft(reply) || claimsBalanceChange(reply);
+
   Future<Map<String, Object?>> _handleToolCall(
       String name,
       Map<String, dynamic> args,
       List<DraftTx> pending,
       Set<String> searchedIds,
       String userText) async {
+    _step(_toolStepLabels[name] ?? 'Menjalankan $name');
     if (name == 'calculate') {
       final expr = '${args['expression'] ?? ''}';
       final v = Calc.eval(expr);
@@ -1199,13 +1391,23 @@ class _ChatPanelState extends State<ChatPanel> {
   final _input = TextEditingController();
   final _focus = FocusNode();
   late final ChatController _chat;
-  Worker? _w;
+  final _workers = <Worker>[];
 
   @override
   void initState() {
     super.initState();
     _chat = ensureChat();
-    _w = ever(_chat.messages, (_) => _toBottom());
+    _workers.addAll([
+      ever(_chat.messages, (_) => _toBottom()),
+      // Gelembung "berpikir" muncul setelah pesan pengguna tersimpan →
+      // gulir lagi agar tidak tertutup.
+      ever<bool>(_chat.sending, (v) {
+        if (v) _toBottom();
+      }),
+      // Langkah baru menambah tinggi gelembung; ikuti hanya bila pengguna
+      // memang sedang di bawah (tidak menarik paksa saat membaca riwayat).
+      ever(_chat.steps, (_) => _toBottom(onlyIfNearBottom: true)),
+    ]);
     _focus.addListener(() {
       if (_focus.hasFocus) widget.onActivate?.call();
       if (mounted) setState(() {});
@@ -1220,23 +1422,31 @@ class _ChatPanelState extends State<ChatPanel> {
   /// controller yang sama; hanya gulir bila tepat satu yang terpasang.
   bool get _canScroll => _scroll.positions.length == 1;
 
-  void _toBottom({bool animate = true}) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_canScroll) return;
-      final max = _scroll.position.maxScrollExtent;
+  void _toBottom({bool animate = true, bool onlyIfNearBottom = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || !_canScroll) return;
+      final pos = _scroll.position;
+      if (onlyIfNearBottom && pos.maxScrollExtent - pos.pixels > 160) return;
       if (animate) {
-        _scroll.animateTo(max,
+        await _scroll.animateTo(pos.maxScrollExtent,
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic);
       } else {
-        _scroll.jumpTo(max);
+        _scroll.jumpTo(pos.maxScrollExtent);
       }
+      // ListView.builder baru tahu tinggi item terakhir setelah item itu
+      // dibangun; bila batas bawah bertambah selama animasi, susul.
+      if (!mounted || !_canScroll) return;
+      final p = _scroll.position;
+      if (p.maxScrollExtent - p.pixels > 1) p.jumpTo(p.maxScrollExtent);
     });
   }
 
   @override
   void dispose() {
-    _w?.dispose();
+    for (final w in _workers) {
+      w.dispose();
+    }
     _scroll.dispose();
     _input.dispose();
     _focus.dispose();
@@ -1263,11 +1473,10 @@ class _ChatPanelState extends State<ChatPanel> {
         itemCount: _chat.messages.length + (_chat.sending.value ? 1 : 0),
         itemBuilder: (_, i) {
           if (i >= _chat.messages.length) {
-            return _bubble(
-                c,
-                const SizedBox(
-                    width: 36, child: LinearProgressIndicator(minHeight: 3)),
-                false);
+            return Align(
+              alignment: Alignment.centerLeft,
+              child: ThinkingBubble(chat: _chat, onStop: _chat.stop),
+            );
           }
           final m = _chat.messages[i];
           final isUser = m.role == 'user';
@@ -1294,6 +1503,8 @@ class _ChatPanelState extends State<ChatPanel> {
                       isUser);
                   return GestureDetector(
                     onLongPress: () => _showMessageActions(m, bctx, bubble),
+                    // Desktop: klik kanan membuka menu yang sama.
+                    onSecondaryTap: () => _showMessageActions(m, bctx, bubble),
                     child: bubble,
                   );
                 }),
@@ -1322,12 +1533,28 @@ class _ChatPanelState extends State<ChatPanel> {
                 if (m.retryText != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 8),
-                    child: TextButton.icon(
-                        onPressed: _chat.sending.value
-                            ? null
-                            : () => _chat.retry(m.retryText!),
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('Coba lagi')),
+                    child: Wrap(spacing: 4, runSpacing: 0, children: [
+                      TextButton.icon(
+                          onPressed: _chat.sending.value
+                              ? null
+                              : () => _chat.retry(m.retryText!),
+                          icon: const Icon(Icons.refresh),
+                          label: const Text('Coba lagi')),
+                      if (m.suggestModel)
+                        TextButton.icon(
+                            onPressed: _chat.sending.value
+                                ? null
+                                : () => showModelSheet(_chat),
+                            icon: const Icon(Icons.tune_rounded),
+                            label: const Text('Ganti model')),
+                      if (_chat.canRecordLocally(m.retryText!))
+                        TextButton.icon(
+                            onPressed: _chat.sending.value
+                                ? null
+                                : () => _chat.recordLocally(m.retryText!),
+                            icon: const Icon(Icons.offline_bolt_outlined),
+                            label: const Text('Catat lokal')),
+                    ]),
                   ),
               ]);
         },
@@ -1804,7 +2031,8 @@ Future<void> showModelSheet(ChatController chat) {
   return Get.bottomSheet(
     Builder(builder: (context) {
       final c = AppColors.of(context);
-      return Container(
+      return SheetWidth(
+          child: Container(
         constraints:
             BoxConstraints(maxHeight: MediaQuery.of(context).size.height * .6),
         decoration: BoxDecoration(
@@ -1893,7 +2121,7 @@ Future<void> showModelSheet(ChatController chat) {
             ),
           ]),
         ),
-      );
+      ));
     }),
     isScrollControlled: true,
   );
@@ -2037,13 +2265,7 @@ class DraftCard extends StatelessWidget {
                         fontWeight: FontWeight.w600,
                         color: c.textSecondary)),
               ),
-              Icon(Icons.auto_awesome_rounded, size: 14, color: c.accent),
-              const SizedBox(width: 4),
-              Text('Draft AI',
-                  style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: c.accent)),
+              _SourceBadge(local: d.source == 'local'),
             ]),
             const SizedBox(height: 10),
 
@@ -2177,5 +2399,260 @@ class DraftCard extends StatelessWidget {
         ),
       );
     });
+  }
+}
+
+/// Penanda asal draft: dari AI, atau dari parser lokal (tanpa AI) — agar
+/// pengguna tahu mana yang perlu dicek lebih teliti.
+class _SourceBadge extends StatelessWidget {
+  const _SourceBadge({required this.local});
+  final bool local;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final color = local ? c.warning : c.accent;
+    return Tooltip(
+      message: local
+          ? 'Dibuat parser lokal di perangkat (tanpa AI). Cek jenis & nominal.'
+          : 'Dibuat oleh asisten AI',
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+            color: color.withValues(alpha: .12),
+            borderRadius: BorderRadius.circular(999)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Icon(local ? Icons.offline_bolt_outlined : Icons.auto_awesome_rounded,
+              size: 13, color: color),
+          const SizedBox(width: 4),
+          Text(local ? 'Lokal' : 'AI',
+              style: TextStyle(
+                  fontSize: 11.5, fontWeight: FontWeight.w700, color: color)),
+        ]),
+      ),
+    );
+  }
+}
+
+/// Indikator "sedang berpikir": titik bergelombang + langkah proses nyata
+/// (bertanya ke model, menghitung, menyiapkan draft …), jejak langkah yang
+/// sudah selesai, serta penghitung waktu dengan opsi berhenti bila lambat.
+class ThinkingBubble extends StatefulWidget {
+  const ThinkingBubble({super.key, required this.chat, this.onStop});
+  final ChatController chat;
+  final VoidCallback? onStop;
+
+  @override
+  State<ThinkingBubble> createState() => _ThinkingBubbleState();
+}
+
+class _ThinkingBubbleState extends State<ThinkingBubble>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _anim = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1400))
+    ..repeat();
+  Timer? _clock;
+  int _secs = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+  }
+
+  void _tick() {
+    final since = widget.chat.stepsSince;
+    if (!mounted || since == null) return;
+    final s = DateTime.now().difference(since).inSeconds;
+    if (s != _secs) setState(() => _secs = s);
+  }
+
+  @override
+  void dispose() {
+    _clock?.cancel();
+    _anim.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final still = MediaQuery.of(context).disableAnimations;
+    if (still && _anim.isAnimating) _anim.stop();
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      constraints: const BoxConstraints(maxWidth: 320),
+      decoration: BoxDecoration(
+          color: c.surface,
+          border: Border.all(color: c.border),
+          borderRadius: BorderRadius.circular(16)),
+      child: Obx(() {
+        final steps = widget.chat.steps.toList();
+        final current = steps.isEmpty ? 'Memproses' : steps.last;
+        // Maks. 2 langkah selesai terakhir agar tetap ringkas.
+        final done = steps.length <= 1
+            ? const <String>[]
+            : steps.sublist(math.max(0, steps.length - 3), steps.length - 1);
+        return Semantics(
+          liveRegion: true,
+          label: current,
+          child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final d in done)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.check_circle_rounded,
+                          size: 14, color: c.success),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(d,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: c.textMuted)),
+                      ),
+                    ]),
+                  ),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  _Dots(anim: _anim, color: c.accent),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 250),
+                      transitionBuilder: (child, a) => FadeTransition(
+                          opacity: a,
+                          child: SlideTransition(
+                              position: Tween(
+                                      begin: const Offset(0, .4),
+                                      end: Offset.zero)
+                                  .animate(a),
+                              child: child)),
+                      child: _Shimmer(
+                        key: ValueKey(current),
+                        anim: _anim,
+                        still: still,
+                        base: c.textSecondary,
+                        highlight: c.textPrimary,
+                        child: Text('$current…',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 13.5, fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                  ),
+                  if (_secs >= 3) ...[
+                    const SizedBox(width: 8),
+                    Text('${_secs}d',
+                        style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textMuted,
+                            fontFeatures: const [
+                              ui.FontFeature.tabularFigures()
+                            ])),
+                  ],
+                ]),
+                if (_secs >= 15)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text('Model lambat merespons. ',
+                              style:
+                                  TextStyle(fontSize: 12, color: c.textMuted)),
+                          if (widget.onStop != null)
+                            InkWell(
+                              onTap: widget.onStop,
+                              child: Text('Hentikan',
+                                  style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.accent)),
+                            ),
+                        ]),
+                  ),
+              ]),
+        );
+      }),
+    );
+  }
+}
+
+/// Tiga titik yang naik-turun bergantian (gelombang).
+class _Dots extends StatelessWidget {
+  const _Dots({required this.anim, required this.color});
+  final Animation<double> anim;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: 26,
+        height: 14,
+        child: AnimatedBuilder(
+          animation: anim,
+          builder: (_, __) =>
+              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            for (var i = 0; i < 3; i++)
+              Builder(builder: (_) {
+                // Tiap titik tertinggal 1/6 siklus; naik di paruh pertama.
+                final t = (anim.value - i / 6) % 1.0;
+                final lift = t < .5 ? math.sin(t * 2 * math.pi) : 0.0;
+                return Transform.translate(
+                  offset: Offset(0, -4 * lift),
+                  child: Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                        color: color.withValues(alpha: .45 + .55 * lift),
+                        shape: BoxShape.circle),
+                  ),
+                );
+              }),
+          ]),
+        ),
+      );
+}
+
+/// Kilau yang menyapu teks status (menandakan masih bekerja).
+class _Shimmer extends StatelessWidget {
+  const _Shimmer(
+      {super.key,
+      required this.anim,
+      required this.still,
+      required this.base,
+      required this.highlight,
+      required this.child});
+  final Animation<double> anim;
+  final bool still;
+  final Color base, highlight;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (still) {
+      return DefaultTextStyle.merge(
+          style: TextStyle(color: base), child: child);
+    }
+    return AnimatedBuilder(
+      animation: anim,
+      child: child,
+      builder: (_, child) => ShaderMask(
+        blendMode: BlendMode.srcIn,
+        shaderCallback: (r) {
+          final x = -2.0 + 4.0 * anim.value; // sapuan kiri → kanan
+          return LinearGradient(
+            begin: Alignment(x - 1, 0),
+            end: Alignment(x + 1, 0),
+            colors: [base, highlight, base],
+            stops: const [.3, .5, .7],
+          ).createShader(r);
+        },
+        child: child,
+      ),
+    );
   }
 }

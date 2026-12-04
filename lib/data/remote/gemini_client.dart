@@ -21,6 +21,7 @@ class GeminiClient implements AiClient {
     required Set<String> enabledTools,
     required ToolHandler onToolCall,
     bool continueAfterAction = false,
+    bool requireTool = false,
   }) async {
     final contents = <Map<String, dynamic>>[
       for (final h in history)
@@ -57,6 +58,10 @@ class GeminiClient implements AiClient {
               'tools': [
                 {'functionDeclarations': declarations}
               ],
+            if (requireTool && toolTurns == 0 && declarations.isNotEmpty)
+              'toolConfig': {
+                'functionCallingConfig': {'mode': 'ANY'}
+              },
             'generationConfig': {
               'temperature': 0.2,
               'topP': 0.9,
@@ -85,7 +90,8 @@ class GeminiClient implements AiClient {
               Map<String, dynamic>.from(part['functionCall'] as Map)
         ];
         if (declarations.isEmpty && calls.isNotEmpty) {
-          throw AiException('Asisten meminta aksi yang tidak tersedia.');
+          throw AiException('Asisten meminta aksi yang tidak tersedia.',
+              retryable: true, modelIssue: true);
         }
         if (calls.isEmpty) {
           return AiReply(
@@ -98,7 +104,8 @@ class GeminiClient implements AiClient {
           );
         }
         if (toolTurns >= 4) {
-          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.');
+          throw AiException('Asisten terlalu lama memproses aksi. Coba lagi.',
+              retryable: true, modelIssue: true);
         }
         contents.add(Map<String, dynamic>.from(content!));
         final responses = <Map<String, Object?>>[];
@@ -117,7 +124,8 @@ class GeminiClient implements AiClient {
           });
         }
         if (responses.isEmpty) {
-          throw AiException('Asisten meminta aksi yang tidak dikenal.');
+          throw AiException('Asisten meminta aksi yang tidak dikenal.',
+              retryable: true, modelIssue: true);
         }
         if (actionPrepared && !(continueAfterAction && toolTurns < 2)) {
           return AiReply(reply: draftReadyText);

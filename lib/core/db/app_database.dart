@@ -1,12 +1,41 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class AppDatabase {
   /// v1: satu jatah. v2: multi-jatah (satu dompet + plan aktif per jatah).
   static const schemaVersion = 2;
 
+  static bool get _isDesktopFfi =>
+      !kIsWeb && (Platform.isWindows || Platform.isLinux);
+
+  /// Windows/Linux tidak punya plugin sqflite native: pakai SQLite via FFI.
+  /// Dipanggil sekali sebelum [open].
+  static void initPlatform() {
+    if (_isDesktopFfi) {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+    }
+  }
+
+  /// Lokasi default DB. Di desktop, `getDatabasesPath()` versi FFI menunjuk
+  /// ke folder kerja (.dart_tool) — pakai folder data aplikasi
+  /// (mis. %APPDATA%\<company>\jatah di Windows) agar data tetap ada.
+  static Future<String> defaultPath() async {
+    if (_isDesktopFfi) {
+      final dir = await getApplicationSupportDirectory();
+      await dir.create(recursive: true);
+      return p.join(dir.path, 'jatah.db');
+    }
+    return p.join(await getDatabasesPath(), 'jatah.db');
+  }
+
   static Future<Database> open({String? path, int? version}) async {
-    final file = path ?? p.join(await getDatabasesPath(), 'jatah.db');
+    final file = path ?? await defaultPath();
     final target = version ?? schemaVersion;
     return openDatabase(
       file,

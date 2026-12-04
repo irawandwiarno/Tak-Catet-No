@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:jatah/core/theme/app_theme.dart';
+import 'package:jatah/core/widgets/responsive.dart';
 
 /// Kartu berkelompok bergaya "inset grouped" dengan label kecil di atasnya.
 class SettingsGroup extends StatelessWidget {
@@ -263,7 +264,8 @@ Future<T?> showChoiceSheet<T>({
   return Get.bottomSheet<T>(
     Builder(builder: (context) {
       final c = AppColors.of(context);
-      return Container(
+      return SheetWidth(
+          child: Container(
         decoration: BoxDecoration(
           color: c.bg,
           borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
@@ -327,7 +329,7 @@ Future<T?> showChoiceSheet<T>({
             const SizedBox(height: 12),
           ]),
         ),
-      );
+      ));
     }),
     isScrollControlled: true,
   );
