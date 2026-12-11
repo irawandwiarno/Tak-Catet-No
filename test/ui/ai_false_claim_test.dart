@@ -30,8 +30,16 @@ class _FakeClient implements AiClient {
   }) async {
     calls.add(requireTool);
     if (requireTool && obeyForced) {
-      await onToolCall('create_income',
-          {'amount': 50000, 'wallet_code': 'main', 'note': 'nemu di saku'});
+      await onToolCall('propose_actions', {
+        'actions': [
+          {
+            'op': 'income',
+            'amount': 50000,
+            'wallet_code': 'main',
+            'note': 'nemu di saku'
+          }
+        ]
+      });
       return AiReply(reply: '');
     }
     return AiReply(
@@ -208,8 +216,16 @@ class _TransferClaimClient implements AiClient {
   }) async {
     calls.add(requireTool);
     if (requireTool) {
-      await onToolCall('transfer_money',
-          {'amount': 20000, 'from': 'savings', 'to': 'allowance'});
+      await onToolCall('propose_actions', {
+        'actions': [
+          {
+            'op': 'transfer',
+            'amount': 20000,
+            'from': 'savings',
+            'to': 'allowance'
+          }
+        ]
+      });
       return AiReply(reply: '');
     }
     return AiReply(

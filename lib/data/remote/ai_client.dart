@@ -80,34 +80,19 @@ void throwIfCancelled(CancelToken token, String url) {
 }
 
 /// Tool yang membuat draft aksi (setelahnya loop boleh berhenti).
-const writeTools = {
-  'create_expense',
-  'create_income',
-  'transfer_money',
-  'delete_transaction',
-  'edit_transaction',
-};
+const writeTools = {'propose_actions'};
 
 const draftReadyText =
     'Draft aksi siap. Periksa rinciannya dan konfirmasi di bawah.';
 
+/// Jenis aksi yang boleh ada di `propose_actions` (satu tool umum, bukan
+/// satu tool per jenis).
+const actionOps = ['expense', 'income', 'transfer', 'edit', 'delete'];
+
 /// Satu sumber definisi tool (format skema Gemini: tipe huruf besar).
 /// Penyedia lain memakai [jsonSchema] untuk mengubahnya ke JSON Schema.
-/// Deskripsi sengaja ringkas: deklarasi ikut terkirim di setiap request.
+/// Hanya 3 tool umum; deklarasi ikut terkirim di setiap request, jadi ringkas.
 const aiTools = <Map<String, Object>>[
-  {
-    'name': 'get_spending',
-    'description':
-        'Ringkasan transaksi rentang tanggal: total keluar/masuk, per kategori, rata-rata harian.',
-    'parameters': {
-      'type': 'OBJECT',
-      'properties': {
-        'from': {'type': 'STRING', 'description': 'YYYY-MM-DD'},
-        'to': {'type': 'STRING', 'description': 'YYYY-MM-DD'}
-      },
-      'required': ['from', 'to']
-    }
-  },
   {
     'name': 'calculate',
     'description':
@@ -121,109 +106,75 @@ const aiTools = <Map<String, Object>>[
     }
   },
   {
-    'name': 'create_expense',
+    'name': 'query_data',
     'description':
-        'Draft pengeluaran. wallet_code auto (default) kecuali pengguna menyebut dompet.',
+        'Baca data. kind=spending: ringkasan rentang tanggal (isi from, to). '
+            'kind=transactions: cari transaksi (isi query); wajib sebelum edit/hapus.',
     'parameters': {
       'type': 'OBJECT',
       'properties': {
-        'amount': {'type': 'INTEGER'},
-        'note': {'type': 'STRING'},
-        'category_name': {'type': 'STRING'},
-        'wallet_code': {
+        'kind': {
           'type': 'STRING',
-          'enum': ['auto', 'allowance', 'savings', 'main']
+          'enum': ['spending', 'transactions']
         },
-        'jatah': {
-          'type': 'STRING',
-          'description': 'Nama jatah yang dibebani; kosong = ikut kategori'
-        },
-        'local_date': {'type': 'STRING'}
+        'from': {'type': 'STRING', 'description': 'YYYY-MM-DD'},
+        'to': {'type': 'STRING', 'description': 'YYYY-MM-DD'},
+        'query': {'type': 'STRING', 'description': 'catatan/kategori/nominal'}
       },
-      'required': ['amount', 'wallet_code']
+      'required': ['kind']
     }
   },
-  // Kode dompet tanpa enum: kode jatah dinamis (allowance, allowance_2, ...).
   {
-    'name': 'create_income',
-    'description': 'Draft pemasukan.',
+    'name': 'propose_actions',
+    'description':
+        'Ajukan SATU ATAU LEBIH aksi sekaligus (satu panggilan untuk semua) sebagai draft '
+            'yang menunggu konfirmasi pengguna. Tiap aksi punya op: expense | income | transfer '
+            '| edit | delete. Isi hanya field yang relevan untuk op itu.',
     'parameters': {
       'type': 'OBJECT',
       'properties': {
-        'amount': {'type': 'INTEGER'},
-        'note': {'type': 'STRING'},
-        'wallet_code': {
-          'type': 'STRING',
-          'description': 'main | savings | kode jatah'
+        'actions': {
+          'type': 'ARRAY',
+          'items': {
+            'type': 'OBJECT',
+            'properties': {
+              'op': {'type': 'STRING', 'enum': actionOps},
+              'amount': {'type': 'INTEGER'},
+              'note': {'type': 'STRING'},
+              'category_name': {
+                'type': 'STRING',
+                'description': 'expense/edit'
+              },
+              'wallet_code': {
+                'type': 'STRING',
+                'description':
+                    'expense: auto (default) | main | savings | kode jatah; income: main | savings | kode jatah'
+              },
+              'jatah': {
+                'type': 'STRING',
+                'description':
+                    'expense: nama jatah yang dibebani; kosong = ikut kategori'
+              },
+              'from': {
+                'type': 'STRING',
+                'description': 'transfer: main | savings | kode jatah'
+              },
+              'to': {
+                'type': 'STRING',
+                'description': 'transfer: main | savings | kode jatah'
+              },
+              'local_date': {'type': 'STRING', 'description': 'YYYY-MM-DD'},
+              'transaction_id': {
+                'type': 'STRING',
+                'description': 'edit/delete: dari query_data'
+              },
+              'reason': {'type': 'STRING', 'description': 'delete'}
+            },
+            'required': ['op']
+          }
         }
       },
-      'required': ['amount']
-    }
-  },
-  {
-    'name': 'transfer_money',
-    'description': 'Draft transfer antar dompet.',
-    'parameters': {
-      'type': 'OBJECT',
-      'properties': {
-        'amount': {'type': 'INTEGER'},
-        'from': {
-          'type': 'STRING',
-          'description': 'main | savings | kode jatah'
-        },
-        'to': {'type': 'STRING', 'description': 'main | savings | kode jatah'},
-        'note': {'type': 'STRING'}
-      },
-      'required': ['amount', 'from', 'to']
-    }
-  },
-  {
-    'name': 'search_transactions',
-    'description':
-        'Cari transaksi (catatan/kategori/nominal). Wajib sebelum edit/hapus.',
-    'parameters': {
-      'type': 'OBJECT',
-      'properties': {
-        'query': {'type': 'STRING'}
-      },
-      'required': ['query']
-    }
-  },
-  {
-    'name': 'delete_transaction',
-    'description': 'Draft pembatalan transaksi hasil pencarian.',
-    'parameters': {
-      'type': 'OBJECT',
-      'properties': {
-        'transaction_id': {'type': 'STRING'},
-        'reason': {'type': 'STRING'}
-      },
-      'required': ['transaction_id']
-    }
-  },
-  {
-    'name': 'edit_transaction',
-    'description':
-        'Draft perubahan transaksi hasil pencarian; isi field yang berubah saja.',
-    'parameters': {
-      'type': 'OBJECT',
-      'properties': {
-        'transaction_id': {'type': 'STRING'},
-        'amount': {'type': 'INTEGER'},
-        'note': {'type': 'STRING'},
-        'category_name': {'type': 'STRING'},
-        'local_date': {'type': 'STRING'},
-        'wallet_code': {
-          'type': 'STRING',
-          'description': 'auto | main | savings | kode jatah'
-        },
-        'from': {
-          'type': 'STRING',
-          'description': 'main | savings | kode jatah'
-        },
-        'to': {'type': 'STRING', 'description': 'main | savings | kode jatah'}
-      },
-      'required': ['transaction_id']
+      'required': ['actions']
     }
   },
 ];

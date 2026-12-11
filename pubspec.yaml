@@ -1,7 +1,7 @@
 name: jatah
 description: Jatah - pencatatan keuangan berbasis jatah periode + asisten AI.
 publish_to: 'none'
-version: 1.2.4+5
+version: 1.2.5+6
 
 environment:
   sdk: '>=3.3.0 <4.0.0'

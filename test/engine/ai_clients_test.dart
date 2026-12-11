@@ -225,7 +225,7 @@ void main() {
     });
   });
 
-  test('Draft aksi: loop berhenti setelah create_expense', () async {
+  test('Draft aksi: loop berhenti setelah propose_actions', () async {
     final a = FakeAdapter([
       {
         'choices': [
@@ -237,8 +237,9 @@ void main() {
                   'id': 'c1',
                   'type': 'function',
                   'function': {
-                    'name': 'create_expense',
-                    'arguments': '{"amount":15000,"wallet_code":"auto"}'
+                    'name': 'propose_actions',
+                    'arguments':
+                        '{"actions":[{"op":"expense","amount":15000,"wallet_code":"auto"}]}'
                   }
                 }
               ]
@@ -249,7 +250,7 @@ void main() {
     ]);
     final c = OpenAiClient(
         baseUrl: 'https://x/v1', providerName: 'X', dio: fakeDio(a));
-    final r = await askWith(c, {'create_expense'});
+    final r = await askWith(c, {'propose_actions'});
     expect(r.reply, draftReadyText);
     expect(a.requests.length, 1, reason: 'tidak ada request tambahan');
   });

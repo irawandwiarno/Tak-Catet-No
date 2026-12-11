@@ -111,13 +111,13 @@ class ChatController extends GetxController {
 
   static const _toolStepLabels = {
     'calculate': 'Menghitung',
-    'get_spending': 'Melihat data pengeluaran',
-    'create_expense': 'Menyiapkan draft pengeluaran',
-    'create_income': 'Menyiapkan draft pemasukan',
-    'transfer_money': 'Menyiapkan draft transfer',
-    'search_transactions': 'Mencari transaksi',
-    'delete_transaction': 'Menyiapkan pembatalan',
-    'edit_transaction': 'Menyiapkan perubahan',
+    'query_data': 'Melihat data',
+    'propose_actions': 'Menyiapkan draft',
+    'expense': 'Menyiapkan draft pengeluaran',
+    'income': 'Menyiapkan draft pemasukan',
+    'transfer': 'Menyiapkan draft transfer',
+    'delete': 'Menyiapkan pembatalan',
+    'edit': 'Menyiapkan perubahan',
   };
   CancelToken? _requestToken;
   bool _stopRequested = false;
@@ -655,11 +655,21 @@ class ChatController extends GetxController {
     return out;
   }
 
-  /// Tool yang dikirim ke model untuk pesan ini.
+  /// Tool yang dikirim ke model: baca (calculate, query_data) selalu ada;
+  /// propose_actions hanya bila ada jenis aksi yang boleh untuk pesan ini.
+  @visibleForTesting
+  Set<String> transactionToolsFor(String text, {bool afterOffer = false}) => {
+        'calculate',
+        'query_data',
+        if (actionOpsFor(text, afterOffer: afterOffer).isNotEmpty)
+          'propose_actions',
+      };
+
+  /// Jenis aksi (op di propose_actions) yang boleh untuk pesan ini.
   /// [afterOffer]: pesan asisten sebelumnya menawarkan/menanyakan sesuatu
   /// ("Mau aku catat?") → jawaban singkat "iya/oke" boleh membuat draft.
   @visibleForTesting
-  Set<String> transactionToolsFor(String text, {bool afterOffer = false}) {
+  Set<String> actionOpsFor(String text, {bool afterOffer = false}) {
     final lower = text.toLowerCase();
     final question = RegExp(
             r'(\?|\b(berapa|kapan|apakah|gimana|bagaimana|cukup|bisa|sisa|total|rata|analisis|banding|habis)\b)')
@@ -687,13 +697,7 @@ class ChatController extends GetxController {
         RegExp(r'^\s*(iya|ya|yap|yup|ok|oke|okay|boleh|gas|lanjut|setuju|betul|bener|siap|catat(kan)?|simpan)\b')
             .hasMatch(lower);
     if (agree) {
-      return {
-        'get_spending',
-        'calculate',
-        'create_expense',
-        'create_income',
-        'transfer_money'
-      };
+      return {'expense', 'income', 'transfer'};
     }
     final delete = RegExp(r'\b(hapus|delete|batalkan|batal)\b').hasMatch(lower);
     final hasAmount = LocalParser.parseAmount(text) != null;
@@ -721,13 +725,9 @@ class ChatController extends GetxController {
         !history &&
         (hasAmount || expense || income || transfer);
     return {
-      // Tool baca selalu tersedia: deklarasinya kecil.
-      'get_spending',
-      'calculate',
-      if (record) ...{'create_expense', 'create_income', 'transfer_money'},
-      if (history) 'search_transactions',
-      if (delete) 'delete_transaction',
-      if (edit) 'edit_transaction',
+      if (record) ...{'expense', 'income', 'transfer'},
+      if (delete) 'delete',
+      if (edit) 'edit',
     };
   }
 
@@ -751,37 +751,35 @@ class ChatController extends GetxController {
     final afterOffer = lastAssistant != null &&
         (lastAssistant.text.trim().endsWith('?') ||
             lastAssistant.drafts.isNotEmpty);
+    final ops = actionOpsFor(raw, afterOffer: afterOffer);
     final enabledTools = transactionToolsFor(raw, afterOffer: afterOffer);
     final snapshot = await _snapshot();
-    String systemFor(Set<String> enabledTools) {
-      final writes = enabledTools.any((t) =>
-          t.startsWith('create_') ||
-          t == 'transfer_money' ||
-          t == 'search_transactions');
+    String systemFor(Set<String> enabledTools, Set<String> ops) {
+      final canPropose = enabledTools.contains('propose_actions');
+      final multiPocket = core.pockets.length > 1;
       return [
         'Kamu Asisten Jatah, asisten keuangan pribadi. Bahasa Indonesia, singkat, ramah, maks 4 kalimat. Format uang Rp1.500.000.',
         'Kamu PUNYA akses data pengguna di DATA KEUANGAN di bawah; jawab saldo/jatah/estimasi langsung dari sana. Jangan bilang tidak tahu saldo.',
         'Untuk hitungan yang tidak ada di data (mis. bertahan berapa hari jika belanja X/hari, target nabung), pakai calculate; jangan hitung di kepala. Tunjukkan rumus singkatnya.',
-        'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai get_spending. Jangan mengarang angka.',
+        'Untuk pengeluaran rentang tanggal lain atau per kategori, pakai query_data kind=spending. Jangan mengarang angka.',
         'Pertanyaan pengandaian ("jika/kalau beli X Rp…, cukup sampai kapan?") BUKAN pencatatan: jawab dengan menghitung (kurangi dari saldo, bandingkan dengan jatah/estimasi); tawarkan mencatat hanya bila pengguna minta.',
         'Perhatikan riwayat percakapan: rujukan seperti "itu", "yang tadi", "kalau 300k?" mengacu ke pesan sebelumnya.',
-        if (enabledTools.contains('create_expense'))
-          'Tentukan jenis dari MAKSUD kalimat, bukan dari adanya angka: uang masuk (gaji, bonus, nemu/menemukan uang, dikasih, hadiah, refund, kembalian, "tambahkan ke dompet X") → create_income; memindahkan uang antar dompet → transfer_money; membeli/membayar sesuatu → create_expense. '
-              'Bila transfer tanpa dompet asal/tujuan yang jelas, atau jenisnya ambigu, tanyakan dulu; jangan membuat draft.',
-        if (enabledTools.contains('create_expense'))
-          'Bila ada beberapa barang/nominal, panggil create_expense sekali untuk TIAP barang dalam satu giliran.',
-        if (writes)
-          'Pencatatan/edit/hapus lewat tools dan menunggu konfirmasi. Sebelum edit/hapus cari transaksi dulu; jangan menebak bila hasil tidak unik.',
+        if (canPropose)
+          'Semua pencatatan/edit/hapus lewat SATU tool propose_actions: kumpulkan SEMUA aksi permintaan ini dalam satu panggilan (array actions). Op yang boleh sekarang: ${ops.join(', ')}. '
+              'Tentukan op dari MAKSUD kalimat, bukan dari adanya angka: uang masuk (gaji, bonus, nemu/menemukan uang, dikasih, hadiah, refund, kembalian, "tambahkan ke dompet X") → income; memindahkan uang antar dompet → transfer; membeli/membayar sesuatu → expense. '
+              'Bila ada beberapa barang/nominal, buat satu aksi expense untuk TIAP barang. '
+              'Bila transfer tanpa dompet asal/tujuan yang jelas, atau jenisnya ambigu, tanyakan dulu; jangan membuat draft. '
+              'JANGAN membuat transfer sendiri untuk menutup kekurangan saldo; aplikasi menanganinya saat konfirmasi.',
+        if (canPropose && (ops.contains('edit') || ops.contains('delete')))
+          'Sebelum edit/hapus, cari transaksi dulu dengan query_data kind=transactions; jangan menebak bila hasil tidak unik.',
         'Kamu TIDAK bisa menyimpan transaksi sendiri: transaksi baru hanya bisa diajukan lewat tool, lalu tersimpan setelah pengguna menekan Simpan di kartu. '
             'Jangan pernah menulis "berhasil dicatat", "sudah ditambahkan", "saldo sekarang …", "ini drafnya", atau "tekan Simpan" tanpa memanggil tool — kartu konfirmasi HANYA muncul bila kamu memanggil tool. '
             'Bila pengguna menyetujui tawaranmu ("ya", "oke") atau menanyakan kartu yang tidak muncul, panggil tool-nya sekarang.',
-        if (enabledTools.contains('create_expense'))
+        if (ops.contains('expense'))
           'Pengeluaran: wallet_code auto (jatah→Tabungan→Utama) kecuali dompet disebut. '
-              '${core.pockets.length > 1 ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
+              '${multiPocket ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
               'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
-        if (core.pockets.length > 1 &&
-            enabledTools
-                .any((t) => t == 'transfer_money' || t == 'create_income'))
+        if (multiPocket && canPropose)
           'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
         snapshot,
       ].join('\n');
@@ -796,14 +794,14 @@ class ChatController extends GetxController {
       r = await _client.ask(
           apiKey: key,
           model: model,
-          systemPrompt: systemFor(enabledTools),
+          systemPrompt: systemFor(enabledTools, ops),
           history: history,
           userText: text,
           cancelToken: cancelToken,
           enabledTools: enabledTools,
           continueAfterAction: LocalParser.amountCount(raw) > 1,
           onToolCall: (name, args) =>
-              _handleToolCall(name, args, pending, searchedIds, raw));
+              _handleToolCall(name, args, pending, searchedIds, raw, ops));
     } on AiCancelledException {
       await _say('Permintaan AI dihentikan.', drafts: pending);
       return;
@@ -829,20 +827,21 @@ class ChatController extends GetxController {
     if (pending.isEmpty && falseClaim && contextHasAmount) {
       debugPrint('AI mengaku mencatat tanpa tool; minta ulang (tool wajib).');
       _step('Memastikan draft benar-benar dibuat');
-      const recordTools = {'create_expense', 'create_income', 'transfer_money'};
+      const recordTools = {'propose_actions'};
+      const recordOps = {'expense', 'income', 'transfer'};
       try {
         r = await _client.ask(
             apiKey: key,
             model: model,
-            systemPrompt: systemFor(recordTools),
+            systemPrompt: systemFor(recordTools, recordOps),
             history: history,
             userText: text,
             cancelToken: cancelToken,
             enabledTools: recordTools,
             requireTool: true,
             continueAfterAction: LocalParser.amountCount(raw) > 1,
-            onToolCall: (name, args) =>
-                _handleToolCall(name, args, pending, searchedIds, raw));
+            onToolCall: (name, args) => _handleToolCall(
+                name, args, pending, searchedIds, raw, recordOps));
       } on AiCancelledException {
         await _say('Permintaan AI dihentikan.', drafts: pending);
         return;
@@ -897,13 +896,74 @@ class ChatController extends GetxController {
   static bool claimsRecorded(String reply) =>
       claimsDraft(reply) || claimsBalanceChange(reply);
 
+  /// Pintu masuk tool umum → operasi internal ([_runOp]).
   Future<Map<String, Object?>> _handleToolCall(
       String name,
       Map<String, dynamic> args,
       List<DraftTx> pending,
       Set<String> searchedIds,
-      String userText) async {
+      String userText,
+      Set<String> ops) async {
     _step(_toolStepLabels[name] ?? 'Menjalankan $name');
+    switch (name) {
+      case 'calculate':
+        return _runOp('calculate', args, pending, searchedIds, userText);
+      case 'query_data':
+        return switch (args['kind']) {
+          'spending' =>
+            _runOp('get_spending', args, pending, searchedIds, userText),
+          'transactions' =>
+            _runOp('search_transactions', args, pending, searchedIds, userText),
+          _ => Future.value(<String, Object?>{
+              'ok': false,
+              'message': 'kind harus spending | transactions.'
+            }),
+        };
+      case 'propose_actions':
+        final actions = args['actions'];
+        if (actions is! List || actions.isEmpty) {
+          return {'ok': false, 'message': 'actions kosong.'};
+        }
+        final results = <Map<String, Object?>>[];
+        for (final a in actions.take(10)) {
+          if (a is! Map) continue;
+          final act = Map<String, dynamic>.from(a);
+          final op = '${act['op']}';
+          if (!ops.contains(op)) {
+            results.add({
+              'op': op,
+              'ok': false,
+              'message': 'Aksi "$op" tidak diizinkan untuk permintaan ini.'
+            });
+            continue;
+          }
+          _step(_toolStepLabels[op] ?? 'Menyiapkan draft');
+          final r = await _runOp(
+              switch (op) {
+                'expense' => 'create_expense',
+                'income' => 'create_income',
+                'transfer' => 'transfer_money',
+                'edit' => 'edit_transaction',
+                'delete' => 'delete_transaction',
+                _ => op,
+              },
+              act,
+              pending,
+              searchedIds,
+              userText);
+          results.add({'op': op, ...r});
+        }
+        return {
+          'ok': results.any((r) => r['ok'] == true),
+          'results': results,
+        };
+    }
+    return {'ok': false, 'message': 'Tool tidak dikenal.'};
+  }
+
+  /// Operasi internal (satu per jenis aksi) di balik tool umum.
+  Future<Map<String, Object?>> _runOp(String name, Map<String, dynamic> args,
+      List<DraftTx> pending, Set<String> searchedIds, String userText) async {
     if (name == 'calculate') {
       final expr = '${args['expression'] ?? ''}';
       final v = Calc.eval(expr);
@@ -1293,6 +1353,14 @@ class ChatController extends GetxController {
       }
       if (!res.ok) {
         d.state.value = 'pending';
+        // Kekurangan dana: tawarkan transfer penutup, lalu coba lagi.
+        final wallet = d.kind == 'transfer' ? w(d.from) : (target.single);
+        if (res.shortage > 0 && wallet != null && d.action != 'delete') {
+          if (await _coverShortage(d, wallet, res.shortage)) {
+            return await confirm(d, announce: announce);
+          }
+          return false;
+        }
         await _say(
             'Dana kurang ${Money.fmt(res.shortage)}. Tambah modal atau ubah nominal dulu.',
             error: true);
@@ -1314,6 +1382,62 @@ class ChatController extends GetxController {
       await _say('Gagal menyimpan: $e', error: true);
       return false;
     }
+  }
+
+  /// Dompet [wallet] kurang [shortage] untuk [d]. Cari dompet lain yang
+  /// cukup, tanya pengguna, lalu transfer (catatan menyebut transaksi yang
+  /// ditutup). True bila transfer berhasil dan [d] boleh dicoba lagi.
+  Future<bool> _coverShortage(DraftTx d, String wallet, int shortage) async {
+    String nameOf(String c) => switch (c) {
+          'main' => 'Utama',
+          'savings' => 'Tabungan',
+          _ => core.pocketOf(c)?.name ?? c,
+        };
+    final label = d.note.trim().isEmpty ? 'transaksi' : '"${d.note.trim()}"';
+    // Urutan: Tabungan, Utama, lalu jatah lain. Jangan ambil dompet yang
+    // sudah ikut dipakai pengeluaran auto (percuma).
+    final candidates = [
+      'savings',
+      'main',
+      for (final p in core.pockets) p.code,
+    ].where((c) => c != wallet && core.balanceOf(c) >= shortage).toList();
+    if (candidates.isEmpty) {
+      await _say(
+          'Dana ${nameOf(wallet)} kurang ${Money.fmt(shortage)} untuk $label, '
+          'dan tidak ada dompet lain yang cukup. Tambah modal atau ubah nominal dulu.',
+          error: true);
+      return false;
+    }
+    final from = candidates.first;
+    await _say(
+        'Saldo ${nameOf(wallet)} kurang ${Money.fmt(shortage)} untuk $label. '
+        'Aku usulkan transfer ${Money.fmt(shortage)} dari ${nameOf(from)} dulu.');
+    final ok = await confirmDialog(
+        'Dana ${nameOf(wallet)} kurang',
+        'Transfer ${Money.fmt(shortage)} dari ${nameOf(from)} ke ${nameOf(wallet)} '
+            'untuk menutup kekurangan $label, lalu lanjutkan menyimpan?',
+        ok: 'Transfer & lanjut');
+    if (!ok) {
+      await _say('Transfer dibatalkan; draft tetap menunggu.');
+      return false;
+    }
+    final res = await core.engine.transfer(
+        from: from,
+        to: wallet,
+        amount: shortage,
+        note:
+            'Tambah kekurangan: ${d.note.trim().isEmpty ? 'transaksi' : d.note.trim()}',
+        at: DateTime.now(),
+        idem: const Uuid().v4(),
+        source: 'ai');
+    if (!res.ok) {
+      await _say('Transfer gagal: dana ${nameOf(from)} kurang.', error: true);
+      return false;
+    }
+    await core.refresh(roll: false);
+    await _say(
+        '✅ Transfer ${Money.fmt(shortage)} ${nameOf(from)} → ${nameOf(wallet)} selesai. Melanjutkan penyimpanan.');
+    return true;
   }
 
   void cancel(DraftTx d) => d.state.value = 'cancelled';

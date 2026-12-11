@@ -6,7 +6,7 @@ import 'package:jatah/modules/ai_chat/ai_chat_page.dart';
 import '../engine/test_helpers.dart';
 
 void main() {
-  const creates = {'create_expense', 'create_income', 'transfer_money'};
+  const creates = {'expense', 'income', 'transfer'};
 
   testWidgets('Tool AI: angka tidak otomatis pengeluaran; draft lokal berlabel',
       (tester) async {
@@ -30,16 +30,14 @@ void main() {
       'makan 15k',
       'Aku mau kamu kasih tabungan uang 40rbu', // "mau" = perintah, typo rbu
     ]) {
-      expect(chat.transactionToolsFor(s).containsAll(creates), isTrue,
-          reason: s);
+      expect(chat.actionOpsFor(s).containsAll(creates), isTrue, reason: s);
     }
     // Pengandaian & hapus → tanpa tool catat.
     for (final s in [
       'jika beli aquarium 600k cukup sampai kapan',
       'hapus transaksi kopi 18k',
     ]) {
-      expect(chat.transactionToolsFor(s).intersection(creates), isEmpty,
-          reason: s);
+      expect(chat.actionOpsFor(s).intersection(creates), isEmpty, reason: s);
     }
 
     Future<void> frames([int n = 8]) async {
