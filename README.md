@@ -1,75 +1,115 @@
-# Jatah — Dompet Harian (Flutter · GetX · sqflite · Gemini)
+# Jatah — Dompet Harian
 
-Implementasi PRD v1.0. Lihat tabel status di bawah untuk apa yang sudah/belum ada.
+Aplikasi pencatat keuangan pribadi berbasis **jatah**. Kamu menentukan uang yang boleh dipakai per periode (misalnya Rp100.000 per hari), dan Jatah menjaga agar pengeluaranmu tidak melewatinya. Sisa yang tidak terpakai otomatis ditabung.
 
-## Setup (sekali)
-Folder ini hanya berisi `lib/`, `test/`, `pubspec.yaml`. Scaffold Android dibuat Flutter:
+Semua data tersimpan **di perangkatmu**, tanpa akun dan tanpa server.
+
+## Kenapa jatah?
+
+Mencatat setiap pengeluaran itu melelahkan, dan angka total bulanan sulit dipakai untuk mengambil keputusan hari ini. Dengan jatah, pertanyaannya jadi sederhana: *"hari ini masih boleh jajan berapa?"*
+
+## Cara kerjanya
+
+Uangmu dibagi ke tiga dompet:
+
+| Dompet | Fungsi |
+|---|---|
+| **Jatah** | Uang yang boleh dipakai pada periode ini. Pengeluaran biasa mengurangi dompet ini. |
+| **Utama** | Modal / saldo induk. Jatah periode berikutnya diisi ulang dari sini. |
+| **Tabungan** | Tempat sisa jatah terkumpul. |
+
+Di akhir setiap periode:
+
+1. **Sisa jatah** dipindahkan ke **Tabungan**.
+2. Jatah periode berikutnya **diisi ulang dari Utama**.
+
+Kalau pengeluaran melebihi jatah, kekurangannya diambil dari Tabungan, lalu Utama. Rinciannya ditampilkan sebelum kamu menyimpan.
+
+Kalau beberapa hari tidak membuka aplikasi, Jatah menyusul semua periode yang terlewat dan menampilkan ringkasannya.
+
+## Fitur
+
+- **Jatah fleksibel:** periode harian, mingguan, bulanan, atau tiap N hari. Bisa punya beberapa jatah sekaligus (misalnya *Makan* dan *Bensin*), masing-masing dengan aturan sendiri.
+- **Catat cepat:** pengeluaran, pemasukan, dan transfer antar dompet, dengan kategori dan tanggal. Transaksi yang salah bisa dibatalkan dan dananya dikembalikan ke dompet asal.
+- **Riwayat dan statistik:** cari dan filter transaksi, lihat pengeluaran per hari dan per kategori.
+- **Asisten AI (opsional):** catat dan tanya lewat chat biasa.
+  - "makan 15k dan galon 22k" → dua draf pengeluaran.
+  - "nemu uang 50k, tambahkan ke utama" → draf pemasukan.
+  - "sisa jatah berapa?" → jawaban dari datamu.
+  - Setiap transaksi dari AI muncul sebagai **kartu yang harus kamu konfirmasi** dulu. AI tidak menyimpan apa pun sendiri.
+  - Kartu berlabel **AI** atau **Lokal** agar jelas asalnya.
+- **Backup dan pemulihan:** ekspor ke Excel atau JSON, pulihkan dari file.
+- **Mode privasi:** samarkan nominal di layar.
+- **Tema** terang dan gelap, dengan tata letak yang menyesuaikan layar lebar.
+
+## Asisten AI
+
+Fitur AI bersifat opsional dan memakai **API key milikmu sendiri**. Didukung: Gemini, Claude, OpenAI, DeepSeek, Qwen, OpenRouter, Groq, Mistral, serta API lain yang kompatibel dengan OpenAI (isi URL sendiri).
+
+Isi key lewat **Pengaturan → Asisten AI → Penyedia & API key**, lalu pilih model dari daftar. Jika AI gagal, tersedia tombol **Coba lagi**, **Ganti model**, dan **Catat lokal**.
+
+Tanpa AI, parser bawaan di perangkat tetap bisa mencatat kalimat sederhana seperti `makan 15k`, `+500k ke utama`, atau `transfer 50rb dari utama ke tabungan`.
+
+## Unduh dan pasang
+
+### Android
+
+1. Buka halaman **[Releases](../../releases)** dan unduh berkas `.apk` terbaru.
+2. Buka berkas di HP dan izinkan pemasangan dari sumber ini bila diminta.
+3. Buka Jatah, isi modal awal dan aturan jatahmu.
+
+Syarat: Android 7.0 (API 24) atau lebih baru.
+
+### Windows
+
+Kode sumbernya sudah mendukung Windows, tetapi **belum ada berkas rilisnya**, dan versi Windows belum diuji di perangkat sungguhan. Lihat [Membangun dari sumber](#membangun-dari-sumber).
+
+## Privasi
+
+- Data keuangan disimpan lokal di database SQLite di perangkatmu.
+- API key disimpan di penyimpanan aman perangkat (Keystore Android / Credential Locker Windows).
+- Isi chat hanya dikirim ke penyedia AI yang kamu pilih, dan hanya bila asisten AI aktif. Yang ikut terkirim: pesanmu, riwayat percakapan, serta ringkasan saldo, jatah, dan total pengeluaran agar AI bisa menjawab. Daftar transaksi hanya ikut terkirim bila kamu meminta AI mencari, mengubah, atau membatalkan transaksi tertentu.
+- Aplikasi tidak memiliki akun, analitik, atau pelacak.
+
+## Membangun dari sumber
+
+Dibuat dengan [Flutter](https://flutter.dev) (Dart ≥ 3.3) dan GetX.
 
 ```bash
-flutter create --org com.jatah --project-name jatah --platforms android ../jatah_scaffold
-cp -r ../jatah_scaffold/android ./android     # lalu hapus ../jatah_scaffold
+git clone https://github.com/irawandwiarno/Tak-Catet-No.git
+cd Tak-Catet-No
 flutter pub get
-flutter test                 # golden test §19.1 + kasus T-01..T-14
-flutter run
+flutter run                  # jalankan di perangkat / emulator
+flutter test                 # jalankan test
 ```
 
-Pengaturan Android (`android/app/build.gradle`):
-- `applicationId "com.jatah.app"`, `minSdkVersion 21`, `targetSdkVersion 35`
-- `AndroidManifest.xml`: `<uses-permission android:name="android.permission.INTERNET"/>` dan `android:usesCleartextTraffic="false"`
-- Audit minSdk 21 terhadap `flutter_secure_storage` (lihat `docs/adr/0001-minsdk.md`); bila gagal, naikkan ke 23 dan catat di ADR.
+**APK rilis** memerlukan keystore sendiri. Buat `android/key.properties` (berisi `storeFile`, `storePassword`, `keyAlias`, `keyPassword`), lalu:
 
-### Windows (desktop)
-Butuh mesin Windows 10/11 + Visual Studio 2022 (workload **Desktop development with C++**).
+```bash
+flutter build apk --release
+```
+
+**Windows** (di mesin Windows 10/11 dengan Visual Studio 2022, workload *Desktop development with C++*):
 
 ```bash
 flutter config --enable-windows-desktop
-flutter doctor               # pastikan baris "Visual Studio" ✓
-flutter pub get
-flutter run -d windows       # debug
-flutter build windows        # rilis → build/windows/x64/runner/Release/
+flutter build windows --release
 ```
 
-- Database memakai SQLite via FFI (`sqflite_common_ffi`, library SQLite ikut terbundel otomatis)
-  dan disimpan di `%APPDATA%\com.example\Jatah\jatah.db`.
-- API key disimpan lewat `flutter_secure_storage` (Windows Credential Locker).
-- Bagikan seluruh isi folder `Release/` (exe + dll + `data/`), bukan hanya `.exe`.
+Hasilnya di `build/windows/x64/runner/Release/`. Bagikan seluruh isi folder itu, bukan hanya `.exe`. Di Windows dan Linux, database memakai SQLite lewat FFI (`sqflite_common_ffi`) dan disimpan di folder data aplikasi.
 
-Tata letak responsif: lebar ≥ 840 px → navigasi samping + konten dipusatkan (maks 720 px);
-sheet/dialog dibatasi lebarnya; klik kanan = tekan lama. Jendela minimum 360×600.
+## Struktur kode
 
-AI (opsional): isi API key di Pengaturan → Asisten AI, atau build pribadi:
-`flutter run --dart-define=GEMINI_KEY=xxxx`
-
-## Arsitektur
-- `domain/engine/jatah_engine.dart` — SELURUH logika uang: waterfall, refill/sweep, catch-up, void/refund, ganti plan, rekonsiliasi, export/restore. Semua tulis dalam 1 `db.transaction`; saldo hanya berubah lewat `wallet_entries`.
-- `domain/engine/allocation_policy.dart` — waterfall murni; dipakai engine **dan** preview UI.
-- `domain/engine/period_calc.dart` — periode harian/mingguan/bulanan(clamp)/custom N hari.
-- `data/query_repo.dart` — semua SQL baca (log, filter tanggal, statistik). Controller tidak menulis SQL.
-- `data/local_parser.dart` — parser offline `makan 15k`, `+500k ke utama`, `transfer 50rb dari utama ke tabungan`.
-- `modules/*` — satu folder per fitur (controller + page).
-
-## Status vs PRD
-| Modul | Status |
+| Lokasi | Isi |
 |---|---|
-| Engine, DB, golden test §19.1, T-01..T-14 | ✅ ditulis |
-| M01 Onboarding (3 langkah) | ✅ |
-| M02 Beranda: hero, mini wallet, banner, chat inline, mode privasi | ✅ |
-| M03 Input pengeluaran + preview alokasi + Undo + ubah/duplikat | ✅ |
-| M04 Dompet + detail + log per dompet (search, tanggal, filter) | ✅ |
-| M05 Tambah/Kurang/Koreksi + Transfer + preset | ✅ |
-| M06 Riwayat global + detail + void | ✅ (swipe & filter lanjutan belum) |
-| M07 Kalender heatmap, stat, bar harian, kategori, insight | ◐ (tanpa donut/line chart/forecast tanggal) |
-| M08 Pengaturan jatah (semua tipe, preview, mulai sekarang/berikutnya) | ✅ |
-| M10 AI: parser lokal + Gemini (JSON schema), draft + konfirmasi wajib | ◐ lihat deviasi |
-| M11 Catch-up sheet + clock guard BR-37 | ✅ |
-| M14 Tema, privasi, rekonsiliasi, reset | ◐ |
-| M13 Backup | ◐ export/restore JSON via clipboard saja |
-| **Belum:** M09 CRUD kategori (kategori seed sudah ada), M12 notifikasi/workmanager, Drive backup, CSV/SAF, app lock PIN/biometrik, l10n `.arb`, font Plus Jakarta/JetBrains Mono, streaming SSE, riwayat sesi AI, varian `list_default`, aksen Emerald |
+| `lib/domain/engine/` | Seluruh logika uang: alokasi dana, rollover, pembatalan, perhitungan periode. |
+| `lib/data/` | Akses database, parser lokal, backup, dan klien AI per penyedia. |
+| `lib/modules/` | Satu folder per fitur (beranda, riwayat, dompet, statistik, chat AI, pengaturan). |
+| `lib/core/` | Tema, widget bersama, dan utilitas. |
+| `test/` | Test engine (termasuk simulasi 5 hari), parser, dan UI. |
 
-## Deviasi sadar dari PRD
-1. **AI tanpa function-calling**: angka dikirim sebagai ringkasan konteks JSON (agregat, tanpa catatan bebas) di system prompt. Parser lokal dipakai lebih dulu bila confidence ≥ 0.8 (hemat token, offline).
-2. **Backdate expense** memakai waterfall dengan saldo saat ini, hanya `period_id`/`local_date` yang mengikuti tanggal.
-3. Heatmap kalender memakai grid sendiri (bukan `table_calendar`) untuk mengurangi dependensi.
+Semua nominal berupa bilangan bulat Rupiah (tanpa desimal), dan saldo hanya berubah lewat catatan transaksi di dalam satu transaksi database.
 
-## Catatan penting
-Kode ini **belum pernah dikompilasi atau dijalankan** (tidak ada Flutter SDK di lingkungan pembuatnya). Angka test dihitung manual dari PRD. Langkah pertama: `flutter pub get && flutter analyze && flutter test`, lalu perbaiki error kecil yang muncul — kemungkinan besar API deprecated (`DropdownButtonFormField.value`, `withValues`) tergantung versi Flutter.
+## Kontribusi
+
+Laporan masalah dan saran sangat diterima lewat [Issues](../../issues).
