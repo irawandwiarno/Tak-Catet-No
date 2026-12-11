@@ -168,7 +168,25 @@ const aiTools = <Map<String, Object>>[
                 'type': 'STRING',
                 'description': 'edit/delete: dari query_data'
               },
-              'reason': {'type': 'STRING', 'description': 'delete'}
+              'reason': {'type': 'STRING', 'description': 'delete'},
+              'items': {
+                'type': 'ARRAY',
+                'description':
+                    'expense dari struk: rincian barang; jumlah semua = amount',
+                'items': {
+                  'type': 'OBJECT',
+                  'properties': {
+                    'name': {'type': 'STRING'},
+                    'amount': {'type': 'INTEGER'}
+                  },
+                  'required': ['name', 'amount']
+                }
+              },
+              'needs_review': {
+                'type': 'BOOLEAN',
+                'description':
+                    'expense dari struk: true bila angka meragukan/hitungan tidak cocok'
+              }
             },
             'required': ['op']
           }

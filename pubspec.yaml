@@ -1,7 +1,7 @@
 name: jatah
 description: Jatah - pencatatan keuangan berbasis jatah periode + asisten AI.
 publish_to: 'none'
-version: 1.2.6+7
+version: 1.2.7+8
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -20,6 +20,8 @@ dependencies:
   # Desktop (Windows/Linux): SQLite via FFI + folder data aplikasi.
   sqflite_common_ffi: ^2.3.3
   path_provider: ^2.1.5
+  google_mlkit_text_recognition: ^1.0.3
+  image_picker: ^1.2.4
 
 dev_dependencies:
   flutter_test:

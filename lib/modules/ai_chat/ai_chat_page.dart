@@ -7,10 +7,22 @@ import 'package:jatah/app/imports.dart';
 import 'package:jatah/core/utils/calc.dart';
 import 'package:jatah/data/remote/ai_client.dart';
 import 'package:jatah/data/remote/ai_config.dart';
+import 'package:jatah/data/receipt_scanner.dart';
 import 'package:jatah/data/remote/ai_provider.dart';
 import 'package:jatah/domain/engine/runway_calc.dart';
 import 'package:jatah/modules/settings/widget/api_key_dialog.dart';
 import 'package:uuid/uuid.dart';
+
+/// Satu baris barang pada struk (nama + jumlah baris). Negatif = potongan.
+class ReceiptItem {
+  ReceiptItem(this.name, this.amount);
+  String name;
+  int amount;
+
+  Map<String, Object?> toJson() => {'name': name, 'amount': amount};
+  static ReceiptItem fromJson(Map j) =>
+      ReceiptItem('${j['name'] ?? ''}', (j['amount'] as num).toInt());
+}
 
 class DraftTx {
   DraftTx(
@@ -31,7 +43,9 @@ class DraftTx {
 
   /// Asal draft: 'ai' (model) atau 'local' (parser offline di perangkat).
   final String source;
-  final int amount;
+
+  /// Total. Untuk draft struk dengan [items] = jumlah semua item.
+  int amount;
   String? categoryId;
   final DateTime date;
   final String note;
@@ -53,6 +67,19 @@ class DraftTx {
   /// terbaru (yang sudah berubah oleh transaksi ini sendiri).
   Map<String, int>? legs;
 
+  /// Teks OCR struk asal draft ini (untuk "Pecah per kategori"). Null bila
+  /// bukan dari scan struk.
+  String? receiptText;
+
+  /// Draft hasil pecah struk (tidak bisa dipecah lagi).
+  bool receiptSplit = false;
+
+  /// Rincian barang dari struk (bisa diedit per item oleh pengguna).
+  List<ReceiptItem>? items;
+
+  /// AI ragu pada angka struk (OCR bisa salah baca): kartu minta diperiksa.
+  bool needsReview = false;
+
   Map<String, Object?> toJson() => {
         'kind': kind,
         'source': source,
@@ -72,6 +99,10 @@ class DraftTx {
         'idem': idem,
         'tx_id': txId,
         'legs': legs,
+        'receipt_text': receiptText,
+        'receipt_split': receiptSplit,
+        'needs_review': needsReview,
+        'items': items?.map((i) => i.toJson()).toList(),
       };
 
   static DraftTx fromJson(Map<String, dynamic> j) {
@@ -92,6 +123,16 @@ class DraftTx {
     d.state.value = (j['state'] as String?) ?? 'pending';
     d.idem = (j['idem'] as String?) ?? d.idem;
     d.txId = j['tx_id'] as String?;
+    d.receiptText = j['receipt_text'] as String?;
+    d.receiptSplit = j['receipt_split'] == true;
+    d.needsReview = j['needs_review'] == true;
+    final its = j['items'];
+    if (its is List) {
+      d.items = [
+        for (final i in its)
+          ReceiptItem.fromJson(Map<String, dynamic>.from(i as Map))
+      ];
+    }
     final l = j['legs'];
     if (l is Map)
       d.legs = {for (final e in l.entries) '${e.key}': e.value as int};
@@ -219,6 +260,22 @@ class ChatController extends GetxController {
         (await core.engine.getSetting(_modelKey(p.id))) ?? p.defaultModel;
     models.clear(); // daftar model milik penyedia lama
     modelsError.value = null;
+    await refreshAiReady();
+  }
+
+  /// AI aktif & siap dipakai (switch nyala + ada API key). Dipakai UI untuk
+  /// menampilkan fitur yang butuh AI, mis. scan struk.
+  final aiReady = false.obs;
+
+  Future<void> refreshAiReady() async {
+    try {
+      final enabled = (await core.engine.getSetting('ai_enabled')) != 'false';
+      aiReady.value = enabled && (await _activeKey()) != null;
+    } catch (e) {
+      // Secure storage bisa gagal (keystore); jangan mengganggu chat.
+      debugPrint('Gagal membaca status AI: $e');
+      aiReady.value = false;
+    }
   }
 
   /// Key penyedia aktif. 'Lainnya' boleh tanpa key (mis. server lokal).
@@ -338,6 +395,7 @@ class ChatController extends GetxController {
     hasOlder.value = old.length >= pageSize;
     _oldestAt = old.isEmpty ? null : old.first['created_at'] as int;
     messages.addAll(old.map(_fromRow));
+    unawaited(refreshAiReady());
     if (messages.isEmpty) {
       messages.add(ChatMessage('assistant',
           'Halo! Catat pengeluaran, pemasukan, transfer, atau tanya "sisa jatah?". AI juga bisa membantu edit/hapus riwayat dengan konfirmasi.'));
@@ -553,13 +611,189 @@ class ChatController extends GetxController {
     }
   }
 
-  Future<void> _runAi(String text, String key) async {
+  /// Pemindai struk (OCR). Bisa diganti di test.
+  @visibleForTesting
+  ReceiptScanner scanner = const ReceiptScanner();
+
+  /// Kesalahan baca OCR yang umum di struk thermal & cara menanganinya.
+  static const _ocrDigitTips =
+      'WASPADA salah baca angka OCR: angka 0 bergaris/berpotong (slashed zero) di struk sering terbaca 8 atau 6 '
+      '(mis. 10.000 terbaca 18.600), dan 1↔7, 5↔6, 3↔8 juga sering tertukar. '
+      'WAJIB verifikasi hitungan sebelum membuat draft, pakai calculate: qty×harga = jumlah baris; jumlah semua baris = subtotal; '
+      'subtotal + pajak − diskon = total; tunai − kembalian = total. Bila ada yang tidak cocok, koreksi digit yang paling mungkin keliru '
+      'sampai semua hitungan konsisten; jangan menelan angka OCR mentah. Nominal retail biasanya kelipatan 100. '
+      'Bila setelah dikoreksi hitungan tetap tidak konsisten, atau total hanya terbaca dari satu angka tanpa pembanding, isi needs_review=true.';
+
+  static const _receiptRules =
+      'MODE STRUK: pesan pengguna adalah hasil OCR struk belanja (bisa berantakan/salah baca; urutan baris dan angka mungkin keliru). '
+      'Rapikan dengan akal sehat lalu panggil propose_actions dengan SATU aksi expense untuk TOTAL YANG DIBAYAR '
+      '(bukan subtotal, tunai, kembalian, atau pajak terpisah; bila ragu, hitung dari item dengan calculate). '
+      'note: nama toko + ringkasan item utama, maks 60 karakter. category_name: pilih yang paling cocok dari daftar kategori. '
+      'local_date: tanggal di struk format YYYY-MM-DD (struk Indonesia biasanya dd/mm/yyyy atau dd-mm-yy), kosongkan bila tidak jelas. '
+      'items: SEMUA baris barang struk sebagai [{name, amount}] (amount = jumlah baris setelah qty×harga, rupiah bulat; nama singkat). '
+      'Biaya tambahan (PPN, service, ongkir) jadi item positif tersendiri dan diskon/potongan item NEGATIF; jumlah semua items HARUS persis sama dengan amount. '
+      'wallet_code auto. Bila teks bukan struk atau total tidak terbaca, JANGAN membuat draft; jelaskan singkat. '
+      '$_ocrDigitTips';
+
+  /// Scan struk: foto → OCR di perangkat → AI merapikan & menyusun draft
+  /// pengeluaran → pengguna konfirmasi di kartu. Hanya teks OCR yang dikirim.
+  ///
+  /// [onPicked] dipanggil begitu foto dipilih (sebelum OCR/AI jalan), mis.
+  /// untuk membuka ruang chat dari panel ringkas di Beranda.
+  Future<void> scanReceipt(ReceiptSource source,
+      {VoidCallback? onPicked}) async {
+    if (sending.value) return;
+    await refreshAiReady();
+    if (!aiReady.value) {
+      AppToast.info('Aktifkan AI dan isi API key dulu untuk scan struk.');
+      return;
+    }
+    final String? path;
+    try {
+      path = await scanner.pick(source);
+    } catch (e) {
+      AppToast.error('Kamera/galeri tidak bisa dibuka: $e');
+      return;
+    }
+    if (path == null) return; // dibatalkan
+    onPicked?.call();
+    final um = ChatMessage('user', '🧾 Scan struk belanja');
+    messages.add(um);
+    um.id = await core.repo.saveMessage(_session, 'user', um.text);
+    sending.value = true;
+    _stopRequested = false;
+    _resetSteps('Membaca struk (OCR di perangkat)');
+    try {
+      final ocr = await scanner.recognize(path);
+      if (ocr.length < 8) {
+        await _say(
+            'Teks struk tidak terbaca. Coba foto lagi: struk rata, terang, dan memenuhi bingkai.',
+            error: true);
+        return;
+      }
+      if (_stopRequested) {
+        await _say('Permintaan dihentikan.');
+        return;
+      }
+      final key = await _activeKey();
+      if (key == null) {
+        await _say('API key belum tersedia.', error: true);
+        return;
+      }
+      _step('Merapikan hasil OCR dengan AI');
+      await _runAi('Hasil OCR struk:\n$ocr', key,
+          forceOps: const {'expense'},
+          systemExtra: _receiptRules,
+          receiptText: ocr);
+    } catch (e) {
+      await _say('Gagal membaca struk: $e', error: true);
+    } finally {
+      _requestToken = null;
+      sending.value = false;
+      steps.clear();
+    }
+  }
+
+  /// Pecah satu draft struk menjadi satu pengeluaran per kategori. AI membaca
+  /// ulang teks OCR yang disimpan; hasilnya MENGGANTIKAN kartu asal di
+  /// tempatnya. Jumlah semua kartu baru dijaga persis sama dengan total asal.
+  Future<void> splitReceipt(DraftTx d) async {
+    final ocr = d.receiptText;
+    if (sending.value ||
+        ocr == null ||
+        d.receiptSplit ||
+        d.state.value != 'pending') {
+      return;
+    }
+    await refreshAiReady();
+    if (!aiReady.value) {
+      AppToast.info('Aktifkan AI dan isi API key dulu.');
+      return;
+    }
+    final um = ChatMessage('user', '🧾 Pecah struk per kategori');
+    messages.add(um);
+    um.id = await core.repo.saveMessage(_session, 'user', um.text);
+    sending.value = true;
+    _stopRequested = false;
+    _resetSteps('Memecah struk per kategori');
+    try {
+      final key = await _activeKey();
+      if (key == null) {
+        await _say('API key belum tersedia.', error: true);
+        return;
+      }
+      final items = d.items;
+      final body = items != null && items.isNotEmpty
+          ? 'Item struk (sudah diperiksa/dikoreksi pengguna, jadikan acuan utama):\n'
+              '${items.map((i) => '- ${i.name}: ${i.amount}').join('\n')}\n\n'
+              'Hasil OCR asli (hanya pembanding):\n$ocr'
+          : 'Hasil OCR struk:\n$ocr';
+      await _runAi(body, key,
+          forceOps: const {'expense'},
+          systemExtra: _splitRules(d),
+          receiptText: ocr,
+          expectTotal: d.amount, onDrafts: (parts) async {
+        // Kartu asal bisa sudah dikonfirmasi/dibatalkan selama AI bekerja.
+        ChatMessage? holder;
+        for (final m in messages) {
+          if (m.drafts.contains(d)) holder = m;
+        }
+        if (holder == null || d.state.value != 'pending') {
+          await _say('Kartu struk sudah diproses, jadi pemecahan dibatalkan.');
+          return true;
+        }
+        for (final p in parts) {
+          p.receiptSplit = true;
+        }
+        final i = holder.drafts.indexOf(d);
+        holder.drafts.replaceRange(i, i + 1, parts);
+        messages.refresh();
+        if (holder.id != null) {
+          await core.repo
+              .updatePayload(holder.id!, _draftsPayload(holder.drafts));
+        }
+        await _say(
+            'Struk dipecah jadi ${parts.length} pengeluaran per kategori '
+            '(total ${Money.fmt(d.amount)}). Kartu di atas sudah diganti.');
+        return true;
+      });
+    } catch (e) {
+      await _say('Gagal memecah struk: $e', error: true);
+    } finally {
+      _requestToken = null;
+      sending.value = false;
+      steps.clear();
+    }
+  }
+
+  String _splitRules(DraftTx d) =>
+      'MODE PECAH STRUK: pesan pengguna adalah hasil OCR struk yang SAMA dengan draft pengeluaran '
+      'Rp${d.amount} (${d.note.isEmpty ? 'tanpa catatan' : d.note}). Kelompokkan item menurut kategori dari daftar kategori '
+      'lalu panggil propose_actions SEKALI dengan SATU aksi expense per kategori (item sekategori digabung). '
+      'Jumlah SEMUA aksi HARUS persis Rp${d.amount}: bagi pajak/diskon/pembulatan proporsional ke aksi yang ada. '
+      'note tiap aksi: nama toko + item utama kategori itu, maks 60 karakter. '
+      'local_date semua aksi: ${ymd(d.date)}. wallet_code auto. Hitung dengan calculate bila perlu. '
+      'Isi items tiap aksi dengan baris barang kategori itu (jumlah items = amount aksi tsb). '
+      'Bila semua item satu kategori, buat satu aksi saja. '
+      '$_ocrDigitTips';
+
+  Future<void> _runAi(String text, String key,
+      {Set<String>? forceOps,
+      String? systemExtra,
+      String? receiptText,
+      int? expectTotal,
+      Future<bool> Function(List<DraftTx>)? onDrafts}) async {
     _lastCall = DateTime.now();
     _step('Bertanya ke ${provider.value.name} · ${aiModel.value}');
     final cancelToken = CancelToken();
     _requestToken = cancelToken;
     try {
-      await _askAi(text, key, cancelToken);
+      await _askAi(text, key, cancelToken,
+          forceOps: forceOps,
+          systemExtra: systemExtra,
+          receiptText: receiptText,
+          expectTotal: expectTotal,
+          onDrafts: onDrafts);
     } on AiCancelledException {
       await _say('Permintaan AI dihentikan.');
     } on AiException catch (e) {
@@ -860,7 +1094,12 @@ class ChatController extends GetxController {
     };
   }
 
-  Future<void> _askAi(String text, String key, CancelToken cancelToken) async {
+  Future<void> _askAi(String text, String key, CancelToken cancelToken,
+      {Set<String>? forceOps,
+      String? systemExtra,
+      String? receiptText,
+      int? expectTotal,
+      Future<bool> Function(List<DraftTx>)? onDrafts}) async {
     // Pesan user terakhir = pesan saat ini (tanpa kutipan balasan).
     final allMessages = messages.toList();
     final currentIndex = allMessages.lastIndexWhere((m) => m.role == 'user');
@@ -880,8 +1119,11 @@ class ChatController extends GetxController {
     final afterOffer = lastAssistant != null &&
         (lastAssistant.text.trim().endsWith('?') ||
             lastAssistant.drafts.isNotEmpty);
-    final ops = actionOpsFor(raw, afterOffer: afterOffer);
-    final enabledTools = transactionToolsFor(raw, afterOffer: afterOffer);
+    // Mode struk: aksi dipaksa 'expense' (maksud sudah jelas dari fitur scan).
+    final ops = forceOps ?? actionOpsFor(raw, afterOffer: afterOffer);
+    final enabledTools = forceOps != null
+        ? {'calculate', 'propose_actions'}
+        : transactionToolsFor(raw, afterOffer: afterOffer);
     final snapshot = await _snapshot();
     String systemFor(Set<String> enabledTools, Set<String> ops) {
       final canPropose = enabledTools.contains('propose_actions');
@@ -910,6 +1152,7 @@ class ChatController extends GetxController {
               'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
         if (multiPocket && canPropose)
           'Kode dompet jatah ada di [kurung] pada DATA; pakai kode itu untuk from/to/wallet_code.',
+        if (systemExtra != null) systemExtra,
         snapshot,
       ].join('\n');
     }
@@ -929,8 +1172,9 @@ class ChatController extends GetxController {
           cancelToken: cancelToken,
           enabledTools: enabledTools,
           continueAfterAction: LocalParser.amountCount(raw) > 1,
-          onToolCall: (name, args) =>
-              _handleToolCall(name, args, pending, searchedIds, raw, ops));
+          onToolCall: (name, args) => _handleToolCall(
+              name, args, pending, searchedIds, raw, ops,
+              expectTotal: expectTotal));
     } on AiCancelledException {
       await _say('Permintaan AI dihentikan.', drafts: pending);
       return;
@@ -970,7 +1214,8 @@ class ChatController extends GetxController {
             requireTool: true,
             continueAfterAction: LocalParser.amountCount(raw) > 1,
             onToolCall: (name, args) => _handleToolCall(
-                name, args, pending, searchedIds, raw, recordOps));
+                name, args, pending, searchedIds, raw, recordOps,
+                expectTotal: expectTotal));
       } on AiCancelledException {
         await _say('Permintaan AI dihentikan.', drafts: pending);
         return;
@@ -991,6 +1236,14 @@ class ChatController extends GetxController {
     }
     // Draft dibuat: pakai ringkasan spesifik (bukan kalimat generik) agar
     // jelas bagi pengguna dan riwayat AI di giliran berikutnya.
+    if (receiptText != null) {
+      for (final d in pending) {
+        d.receiptText = receiptText;
+      }
+    }
+    if (onDrafts != null && pending.isNotEmpty && await onDrafts(pending)) {
+      return;
+    }
     final creates = pending.where((d) => d.action == 'create').toList();
     await _say(
         creates.isNotEmpty && creates.length == pending.length
@@ -1032,7 +1285,8 @@ class ChatController extends GetxController {
       List<DraftTx> pending,
       Set<String> searchedIds,
       String userText,
-      Set<String> ops) async {
+      Set<String> ops,
+      {int? expectTotal}) async {
     _step(_toolStepLabels[name] ?? 'Menjalankan $name');
     switch (name) {
       case 'calculate':
@@ -1054,6 +1308,7 @@ class ChatController extends GetxController {
           return {'ok': false, 'message': 'actions kosong.'};
         }
         final results = <Map<String, Object?>>[];
+        final before = pending.length;
         for (final a in actions.take(10)) {
           if (a is! Map) continue;
           final act = Map<String, dynamic>.from(a);
@@ -1081,6 +1336,21 @@ class ChatController extends GetxController {
               searchedIds,
               userText);
           results.add({'op': op, ...r});
+        }
+        // Pecah struk: jumlah semua aksi HARUS persis total struk. Bila tidak,
+        // buang & minta model memperbaiki (loop tool memberinya kesempatan).
+        if (expectTotal != null) {
+          final added = pending.sublist(before);
+          final sum = added.fold<int>(0, (a, d) => a + d.amount);
+          if (sum != expectTotal) {
+            pending.removeRange(before, pending.length);
+            return {
+              'ok': false,
+              'message': 'Jumlah semua aksi Rp$sum harus persis sama dengan total struk Rp$expectTotal '
+                  '(selisih Rp${expectTotal - sum}). Bagi pajak/diskon/pembulatan ke aksi yang ada, '
+                  'lalu panggil propose_actions lagi dengan SEMUA aksi sekaligus.',
+            };
+          }
         }
         return {
           'ok': results.any((r) => r['ok'] == true),
@@ -1147,6 +1417,8 @@ class ChatController extends GetxController {
       // Jatah: disebut user di teks > pilihan AI > ikut kategori.
       d.pocket =
           LocalParser.explicitPocket(userText) ?? _pocketByName(args['jatah']);
+      d.needsReview = args['needs_review'] == true;
+      _attachItems(d, args['items']);
       pending.add(d);
       return {
         'ok': true,
@@ -1309,6 +1581,78 @@ class ChatController extends GetxController {
     }
 
     return {'ok': false, 'message': 'Aksi tidak dikenal.'};
+  }
+
+  /// Pasang rincian item dari AI. Jumlah item dijaga = total draft: bila
+  /// meleset (OCR/AI salah), tambahkan baris "Selisih" agar transparan dan
+  /// tandai untuk diperiksa, bukan mengubah total diam-diam.
+  void _attachItems(DraftTx d, Object? raw) {
+    if (raw is! List) return;
+    final items = <ReceiptItem>[];
+    for (final r in raw.take(60)) {
+      if (r is! Map) continue;
+      final a = r['amount'];
+      final amount = a is num ? a.toInt() : int.tryParse('$a');
+      final name = '${r['name'] ?? ''}'.trim();
+      if (amount == null || amount == 0 || amount.abs() > Money.max) continue;
+      items.add(ReceiptItem(name.isEmpty ? 'Item' : name, amount));
+    }
+    if (items.isEmpty) return;
+    final diff = d.amount - items.fold<int>(0, (a, i) => a + i.amount);
+    if (diff != 0) {
+      items.add(ReceiptItem('Selisih / pembulatan', diff));
+      d.needsReview = true;
+    }
+    d.items = items;
+  }
+
+  /// Ubah satu item struk (nama/jumlah); total draft = jumlah semua item.
+  /// False + toast bila hasilnya tidak valid.
+  bool editReceiptItem(DraftTx d, int index, {String? name, int? amount}) {
+    final items = d.items;
+    if (items == null || index < 0 || index >= items.length) return false;
+    if (d.state.value != 'pending') return false;
+    final it = items[index];
+    final newAmount = amount ?? it.amount;
+    if (newAmount == 0 || newAmount.abs() > Money.max) {
+      AppToast.error('Nominal item tidak valid.');
+      return false;
+    }
+    final total =
+        items.fold<int>(0, (a, i) => a + i.amount) - it.amount + newAmount;
+    if (total < 1 || total > Money.max) {
+      AppToast.error('Total harus lebih dari Rp0.');
+      return false;
+    }
+    final n = (name ?? it.name).trim();
+    it.name = n.isEmpty ? it.name : n;
+    it.amount = newAmount;
+    d.amount = total;
+    d.needsReview = false; // sudah diperiksa pengguna
+    d.state.refresh();
+    persistDraft(d);
+    return true;
+  }
+
+  bool removeReceiptItem(DraftTx d, int index) {
+    final items = d.items;
+    if (items == null ||
+        items.length < 2 ||
+        index < 0 ||
+        index >= items.length) {
+      return false;
+    }
+    if (d.state.value != 'pending') return false;
+    final total = d.amount - items[index].amount;
+    if (total < 1) {
+      AppToast.error('Total harus lebih dari Rp0.');
+      return false;
+    }
+    items.removeAt(index);
+    d.amount = total;
+    d.state.refresh();
+    persistDraft(d);
+    return true;
   }
 
   /// Validasi klien: jangan percaya model (§13.4).
@@ -1685,6 +2029,15 @@ class _ChatPanelState extends State<ChatPanel> {
     }
   }
 
+  /// Pilih sumber foto struk, lalu serahkan ke controller.
+  Future<void> _scanReceipt() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final src = await showAppSheet<ReceiptSource>(const _ReceiptSourceSheet());
+    if (src != null) {
+      await _chat.scanReceipt(src, onPicked: widget.onActivate);
+    }
+  }
+
   /// Dekat batas atas → muat halaman lebih lama, lalu pertahankan posisi
   /// baca (offset digeser sebesar tinggi yang ditambahkan di atas).
   Future<void> _maybeLoadOlder() async {
@@ -1971,6 +2324,19 @@ class _ChatPanelState extends State<ChatPanel> {
           ),
           Row(children: [
             Flexible(child: ModelChip(chat: _chat)),
+            // Scan struk hanya tampil bila AI aktif (ada API key) & di HP.
+            if (_chat.scanner.available)
+              Obx(() => _chat.aiReady.value
+                  ? IconButton(
+                      tooltip: 'Scan struk',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 20,
+                      onPressed:
+                          _chat.sending.value ? null : () => _scanReceipt(),
+                      icon: Icon(Icons.document_scanner_outlined,
+                          color: c.textMuted),
+                    )
+                  : const SizedBox.shrink()),
             Obx(() => IconButton(
                   tooltip: 'Pengaturan chat',
                   visualDensity: VisualDensity.compact,
@@ -2290,6 +2656,62 @@ String prettyModel(String id) => id
     .map((p) => p[0].toUpperCase() + p.substring(1))
     .join(' ');
 
+class _ReceiptSourceSheet extends StatelessWidget {
+  const _ReceiptSourceSheet();
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Text('Scan struk belanja',
+              style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary)),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 0, 4, 12),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Text(
+              'Teks dibaca di perangkat, lalu hanya teksnya yang dikirim ke AI untuk dirapikan. Foto tidak disimpan.',
+              style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+        ),
+      ),
+      Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: c.border),
+        ),
+        child: Column(children: [
+          SettingsTile(
+            icon: Icons.photo_camera_outlined,
+            tint: const Color(0xFF0EA5E9),
+            title: 'Ambil foto',
+            subtitle: 'Foto struk dengan kamera',
+            onTap: () => Get.back(result: ReceiptSource.camera),
+          ),
+          Divider(height: 1, thickness: 1, indent: 60, color: c.border),
+          SettingsTile(
+            icon: Icons.photo_library_outlined,
+            tint: const Color(0xFF8B5CF6),
+            title: 'Pilih dari galeri',
+            subtitle: 'Foto struk yang sudah ada',
+            onTap: () => Get.back(result: ReceiptSource.gallery),
+          ),
+        ]),
+      ),
+      const SizedBox(height: 8),
+    ]);
+  }
+}
+
 /// Pengaturan cepat dari ruang chat: parser lokal, API key & tes koneksi.
 Future<void> showChatSettings(ChatController chat) =>
     showAppSheet<void>(_ChatSettingsSheet(chat));
@@ -2324,6 +2746,7 @@ class _ChatSettingsSheetState extends State<_ChatSettingsSheet> {
     // Dialog yang sama dengan Pengaturan: pilih penyedia, isi key, Tes koneksi.
     await Get.dialog<bool>(const ApiKeyDialog(), barrierDismissible: false);
     await _loadKey();
+    await widget.chat.refreshAiReady();
     // Daftar model bergantung pada penyedia/key → muat ulang bila perlu.
     await widget.chat.loadModels(force: true);
   }
@@ -2517,6 +2940,86 @@ Future<void> showModelSheet(ChatController chat) {
     }),
     isScrollControlled: true,
   );
+}
+
+/// Ubah satu item struk: label & nilai. Total kartu mengikuti jumlah item.
+Future<void> showReceiptItemEditor(ChatController chat, DraftTx d, int index) =>
+    Get.dialog<void>(_ReceiptItemEditor(chat, d, index));
+
+class _ReceiptItemEditor extends StatefulWidget {
+  const _ReceiptItemEditor(this.chat, this.d, this.index);
+  final ChatController chat;
+  final DraftTx d;
+  final int index;
+  @override
+  State<_ReceiptItemEditor> createState() => _ReceiptItemEditorState();
+}
+
+class _ReceiptItemEditorState extends State<_ReceiptItemEditor> {
+  late final ReceiptItem _item = widget.d.items![widget.index];
+  late final _name = TextEditingController(text: _item.name);
+  late final _amount =
+      TextEditingController(text: Money.fmt(_item.amount.abs(), symbol: false));
+  late final bool _discount = _item.amount < 0;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _amount.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final v = Money.parseDigits(_amount.text);
+    if (v == null || v == 0) {
+      AppToast.error('Isi nominal item.');
+      return;
+    }
+    final ok = widget.chat.editReceiptItem(widget.d, widget.index,
+        name: _name.text, amount: _discount ? -v : v);
+    if (ok) Get.back<void>();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canDelete = (widget.d.items?.length ?? 0) > 1;
+    return AlertDialog(
+      title: Text(_discount ? 'Ubah potongan' : 'Ubah item'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(
+          controller: _name,
+          autofocus: true,
+          maxLength: 60,
+          textCapitalization: TextCapitalization.sentences,
+          decoration: const InputDecoration(labelText: 'Nama item'),
+        ),
+        const SizedBox(height: 4),
+        TextField(
+          controller: _amount,
+          keyboardType: TextInputType.number,
+          inputFormatters: [ThousandsFormatter()],
+          decoration: InputDecoration(
+              labelText: _discount ? 'Potongan (Rp)' : 'Harga (Rp)',
+              prefixText: _discount ? '-Rp ' : 'Rp '),
+          onSubmitted: (_) => _save(),
+        ),
+      ]),
+      actions: [
+        if (canDelete)
+          TextButton(
+            onPressed: () {
+              if (widget.chat.removeReceiptItem(widget.d, widget.index)) {
+                Get.back<void>();
+              }
+            },
+            child: const Text('Hapus'),
+          ),
+        TextButton(
+            onPressed: () => Get.back<void>(), child: const Text('Batal')),
+        FilledButton(onPressed: _save, child: const Text('Simpan')),
+      ],
+    );
+  }
 }
 
 class DraftCard extends StatelessWidget {
@@ -2720,6 +3223,89 @@ class DraftCard extends StatelessWidget {
                   ),
                 ),
               ),
+            if (d.items != null && d.items!.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                clipBehavior: Clip.antiAlias,
+                decoration: BoxDecoration(
+                  border: Border.all(color: c.border),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Material(
+                  color: Colors.transparent,
+                  child: Column(children: [
+                    if (st == 'pending')
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text('Rincian item · ketuk untuk ubah',
+                              style: TextStyle(
+                                  fontSize: 11.5, color: c.textMuted)),
+                        ),
+                      ),
+                    for (var i = 0; i < d.items!.length; i++)
+                      InkWell(
+                        key: ValueKey('item-$i'),
+                        onTap: st == 'pending'
+                            ? () => showReceiptItemEditor(chat, d, i)
+                            : null,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 9),
+                          child: Row(children: [
+                            Expanded(
+                              child: Text(d.items![i].name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 13.5, color: c.textPrimary)),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(Money.fmt(d.items![i].amount),
+                                style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: d.items![i].amount < 0
+                                        ? c.success
+                                        : c.textPrimary)),
+                            if (st == 'pending') ...[
+                              const SizedBox(width: 6),
+                              Icon(Icons.edit_outlined,
+                                  size: 15, color: c.textMuted),
+                            ],
+                          ]),
+                        ),
+                      ),
+                  ]),
+                ),
+              ),
+            ],
+            if (d.needsReview && !done)
+              Container(
+                margin: const EdgeInsets.only(top: 6, bottom: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: c.warning.withValues(alpha: .12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(Icons.warning_amber_rounded,
+                          size: 18, color: c.warning),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                            'Periksa nominal: angka struk meragukan. OCR bisa salah baca (mis. angka 0 bergaris terbaca 8). Bandingkan dengan struk, lalu Ubah bila perlu.',
+                            style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.3,
+                                color: c.textPrimary)),
+                      ),
+                    ]),
+              ),
             if (d.action == 'edit')
               Padding(
                 padding: const EdgeInsets.only(top: 6),
@@ -2731,6 +3317,32 @@ class DraftCard extends StatelessWidget {
               AllocationBreakdown(parts),
             ],
             const SizedBox(height: 10),
+
+            // Struk hasil scan: pecah jadi satu pengeluaran per kategori.
+            if (!done &&
+                d.receiptText != null &&
+                !d.receiptSplit &&
+                d.action == 'create')
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: st == 'saving' || chat.sending.value
+                        ? null
+                        : () => chat.splitReceipt(d),
+                    icon: const Icon(Icons.call_split_rounded, size: 18),
+                    label: const Text('Pecah per kategori'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: c.accent,
+                      side: BorderSide(color: c.border),
+                      minimumSize: const Size.fromHeight(40),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12)),
+                    ),
+                  ),
+                ),
+              ),
 
             // ── Aksi / status ──
             if (!done)

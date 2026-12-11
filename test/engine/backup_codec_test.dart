@@ -9,6 +9,7 @@ Map<String, Object?> tablesOnly(Map<String, Object?> d) =>
     {for (final t in JatahEngine.backupTables) t: d[t]};
 
 void main() {
+  backupNameTests();
   test('Backup Excel & JSON: export → ubah data → restore = data semula',
       () async {
     final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
@@ -86,5 +87,12 @@ void main() {
         throwsA(isA<BackupException>()));
     expect(() => BackupCodec.decodeJson([1, 2, 3]),
         throwsA(isA<BackupException>()));
+  });
+}
+
+void backupNameTests() {
+  test('Nama file backup: tanggal lalu jam di paling akhir', () {
+    expect(backupStamp(DateTime(2026, 12, 11, 15, 30)), '2026-12-11-15-30');
+    expect(backupStamp(DateTime(2026, 1, 5, 7, 4)), '2026-01-05-07-04');
   });
 }

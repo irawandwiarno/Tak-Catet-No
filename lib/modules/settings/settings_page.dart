@@ -42,6 +42,9 @@ class SettingsController extends GetxController {
   Future<void> setAiEnabled(bool v) async {
     aiEnabled.value = v;
     await core.engine.setSetting('ai_enabled', v.toString());
+    if (Get.isRegistered<ChatController>()) {
+      await Get.find<ChatController>().refreshAiReady();
+    }
   }
 
   Future<void> pickShortfall() async {
@@ -64,6 +67,9 @@ class SettingsController extends GetxController {
       barrierDismissible: false,
     );
     if (result != null) await load();
+    if (Get.isRegistered<ChatController>()) {
+      await Get.find<ChatController>().refreshAiReady();
+    }
   }
 
   Future<void> reconcile() async {

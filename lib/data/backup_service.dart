@@ -165,6 +165,13 @@ class BackupCodec {
   }
 }
 
+/// Penanda waktu nama file backup: tanggal lalu jam, mis. 2026-12-11-15-30
+/// (tanpa ':' karena tidak valid di nama file Android/Windows).
+String backupStamp(DateTime t) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${ymd(t)}-${two(t.hour)}-${two(t.minute)}';
+}
+
 /// I/O backup: simpan ke file pilihan pengguna & pilih file untuk dipulihkan.
 class BackupService {
   BackupService(this.engine);
@@ -174,7 +181,7 @@ class BackupService {
   Future<String?> export(BackupFormat format,
       {bool includeChat = false}) async {
     final data = await engine.exportData(includeChat: includeChat);
-    final stamp = ymd(DateTime.now());
+    final stamp = backupStamp(DateTime.now());
     final (name, bytes, mime) = switch (format) {
       BackupFormat.json => (
           'jatah-backup-$stamp.json',
