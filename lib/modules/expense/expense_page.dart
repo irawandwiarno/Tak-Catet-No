@@ -120,6 +120,7 @@ class ExpenseController extends GetxController {
       },
       order: pk.plan.fundingOrder,
       allowMainOverdraft: pk.plan.allowMainOverdraft,
+      savingsAbsorbs: core.savingsMinus.value && target == null,
     );
   }
 

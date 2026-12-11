@@ -9,6 +9,7 @@ import 'package:jatah/data/remote/ai_client.dart';
 import 'package:jatah/data/remote/ai_config.dart';
 import 'package:jatah/data/remote/ai_provider.dart';
 import 'package:jatah/domain/engine/runway_calc.dart';
+import 'package:jatah/modules/settings/widget/api_key_dialog.dart';
 import 'package:uuid/uuid.dart';
 
 class DraftTx {
@@ -44,8 +45,58 @@ class DraftTx {
   String? targetTxId;
   String? reason;
   final state = 'pending'.obs; // pending | saving | saved | cancelled | edited
-  final idem = const Uuid().v4();
+  String idem = const Uuid().v4();
   String? txId;
+
+  /// Rincian dana yang BENAR-BENAR terpakai saat disimpan (dompet → nominal).
+  /// Kartu memakai ini setelah tersimpan, bukan hitungan ulang dari saldo
+  /// terbaru (yang sudah berubah oleh transaksi ini sendiri).
+  Map<String, int>? legs;
+
+  Map<String, Object?> toJson() => {
+        'kind': kind,
+        'source': source,
+        'amount': amount,
+        'category_id': categoryId,
+        'date': date.millisecondsSinceEpoch,
+        'note': note,
+        'wallet': wallet,
+        'pocket': pocket,
+        'from': from,
+        'to': to,
+        'action': action,
+        'target_tx_id': targetTxId,
+        'reason': reason,
+        // 'saving' tidak bermakna setelah dimuat ulang → pending.
+        'state': state.value == 'saving' ? 'pending' : state.value,
+        'idem': idem,
+        'tx_id': txId,
+        'legs': legs,
+      };
+
+  static DraftTx fromJson(Map<String, dynamic> j) {
+    final d = DraftTx(
+        kind: j['kind'] as String,
+        amount: j['amount'] as int,
+        categoryId: j['category_id'] as String?,
+        date: DateTime.fromMillisecondsSinceEpoch(j['date'] as int),
+        note: (j['note'] as String?) ?? '',
+        wallet: j['wallet'] as String?,
+        from: j['from'] as String?,
+        to: j['to'] as String?,
+        pocket: j['pocket'] as String?,
+        action: (j['action'] as String?) ?? 'create',
+        targetTxId: j['target_tx_id'] as String?,
+        reason: j['reason'] as String?,
+        source: (j['source'] as String?) ?? 'ai');
+    d.state.value = (j['state'] as String?) ?? 'pending';
+    d.idem = (j['idem'] as String?) ?? d.idem;
+    d.txId = j['tx_id'] as String?;
+    final l = j['legs'];
+    if (l is Map)
+      d.legs = {for (final e in l.entries) '${e.key}': e.value as int};
+    return d;
+  }
 }
 
 class ChatMessage {
@@ -212,21 +263,81 @@ class ChatController extends GetxController {
     _init();
   }
 
+  /// Muat ulang sesi & riwayat dari DB (setelah data diganti: pulihkan
+  /// backup / reset). Tanpa ini pesan lama tetap tampil dan sesi usang.
+  Future<void> reload() async {
+    _requestToken?.cancel('Data diganti');
+    messages.clear();
+    replyTo.value = null;
+    await _init();
+  }
+
+  /// Pesan per halaman: hanya yang terakhir dimuat; sisanya saat gulir ke atas.
+  static const pageSize = 30;
+  final hasOlder = false.obs;
+  bool _loadingOlder = false;
+  int? _oldestAt;
+
+  /// True selama pesan lama disisipkan di atas (UI tidak boleh gulir ke bawah).
+  bool prepending = false;
+
+  ChatMessage _fromRow(DbRow m) {
+    String? reply;
+    var drafts = <DraftTx>[];
+    final p = m['payload_json'] as String?;
+    if (p != null) {
+      try {
+        final map = jsonDecode(p) as Map;
+        reply = map['reply'] as String?;
+        drafts = [
+          for (final d in (map['drafts'] as List?) ?? const [])
+            DraftTx.fromJson(Map<String, dynamic>.from(d as Map))
+        ];
+      } catch (_) {}
+    }
+    return ChatMessage(m['role'] as String, m['content'] as String,
+        id: m['id'] as String?, replyTo: reply, drafts: drafts);
+  }
+
+  /// Muat halaman pesan yang lebih lama (dipanggil saat gulir ke atas).
+  Future<void> loadOlder() async {
+    final before = _oldestAt;
+    if (_loadingOlder || !hasOlder.value || before == null) return;
+    _loadingOlder = true;
+    try {
+      final rows = await core.repo
+          .lastMessages(_session, limit: pageSize, before: before);
+      hasOlder.value = rows.length >= pageSize;
+      if (rows.isEmpty) return;
+      _oldestAt = rows.first['created_at'] as int;
+      prepending = true;
+      messages.insertAll(0, rows.map(_fromRow));
+    } finally {
+      _loadingOlder = false;
+    }
+  }
+
+  /// Parser lokal dijalankan sebelum AI (dibaca/ditulis juga dari Pengaturan).
+  final localFirst = false.obs;
+
+  Future<void> loadLocalFirst() async {
+    localFirst.value = (await core.engine.getSetting(localFirstKey)) == 'true';
+  }
+
+  Future<void> setLocalFirst(bool v) async {
+    localFirst.value = v;
+    await core.engine.setSetting(localFirstKey, v.toString());
+  }
+
   Future<void> _init() async {
+    prepending = false;
+    await loadLocalFirst();
     await _loadModelSetting();
     _session = await core.repo.ensureSession();
-    final old = await core.repo.lastMessages(_session);
-    for (final m in old) {
-      String? reply;
-      final p = m['payload_json'] as String?;
-      if (p != null) {
-        try {
-          reply = (jsonDecode(p) as Map)['reply'] as String?;
-        } catch (_) {}
-      }
-      messages.add(ChatMessage(m['role'] as String, m['content'] as String,
-          id: m['id'] as String?, replyTo: reply));
-    }
+    final old = await core.repo.lastMessages(_session, limit: pageSize);
+    hasOlder.value = old.length >= pageSize;
+    _oldestAt = old.isEmpty ? null : old.first['created_at'] as int;
+    messages.addAll(old.map(_fromRow));
     if (messages.isEmpty) {
       messages.add(ChatMessage('assistant',
           'Halo! Catat pengeluaran, pemasukan, transfer, atau tanya "sisa jatah?". AI juga bisa membantu edit/hapus riwayat dengan konfirmasi.'));
@@ -282,7 +393,25 @@ class ChatController extends GetxController {
         retryText: retryText,
         suggestModel: suggestModel);
     messages.add(m);
-    m.id = await core.repo.saveMessage(_session, 'assistant', text);
+    m.id = await core.repo.saveMessage(_session, 'assistant', text,
+        payload: _draftsPayload(drafts));
+  }
+
+  static String? _draftsPayload(List<DraftTx> drafts) => drafts.isEmpty
+      ? null
+      : jsonEncode({
+          'drafts': [for (final d in drafts) d.toJson()]
+        });
+
+  /// Simpan ulang status draft (disimpan/dibatalkan/diubah) ke riwayat chat
+  /// agar kartu tetap ada & akurat setelah aplikasi dibuka lagi.
+  Future<void> persistDraft(DraftTx d) async {
+    for (final m in messages) {
+      if (m.id != null && m.drafts.contains(d)) {
+        await core.repo.updatePayload(m.id!, _draftsPayload(m.drafts));
+        return;
+      }
+    }
   }
 
   // ───────────── Aksi pesan (tekan lama) ─────────────
@@ -776,7 +905,7 @@ class ChatController extends GetxController {
             'Jangan pernah menulis "berhasil dicatat", "sudah ditambahkan", "saldo sekarang …", "ini drafnya", atau "tekan Simpan" tanpa memanggil tool — kartu konfirmasi HANYA muncul bila kamu memanggil tool. '
             'Bila pengguna menyetujui tawaranmu ("ya", "oke") atau menanyakan kartu yang tidak muncul, panggil tool-nya sekarang.',
         if (ops.contains('expense'))
-          'Pengeluaran: wallet_code auto (jatah→Tabungan→Utama) kecuali dompet disebut. '
+          'Pengeluaran: wallet_code auto (${core.savingsMinus.value ? 'jatah→Tabungan, boleh minus' : 'jatah→Tabungan→Utama'}) kecuali dompet disebut. '
               '${multiPocket ? 'Isi jatah dengan nama jatah bila pengguna menyebutnya; kosongkan agar mengikuti kategori. ' : ''}'
               'Kategori: ${core.categoriesFor('expense').map((c) => c['name']).join(', ')}.',
         if (multiPocket && canPropose)
@@ -1272,6 +1401,7 @@ class ChatController extends GetxController {
       if (d.action == 'delete') {
         await core.engine.voidTx(d.targetTxId!, reason: d.reason);
         d.state.value = 'saved';
+        await persistDraft(d);
         await core.refresh(roll: false);
         if (announce) {
           await _say(
@@ -1367,7 +1497,11 @@ class ChatController extends GetxController {
         return false;
       }
       d.txId = res.txId;
+      if (res.legs.isNotEmpty) {
+        d.legs = {for (final l in res.legs) l.walletCode: l.amount};
+      }
       d.state.value = 'saved';
+      await persistDraft(d);
       await core.refresh(roll: false);
       if (!announce) return true;
       final pk = core.pocketOf(target.pocket);
@@ -1440,7 +1574,10 @@ class ChatController extends GetxController {
     return true;
   }
 
-  void cancel(DraftTx d) => d.state.value = 'cancelled';
+  void cancel(DraftTx d) {
+    d.state.value = 'cancelled';
+    persistDraft(d);
+  }
 
   void edit(DraftTx d) {
     if (d.action != 'create') return;
@@ -1449,6 +1586,7 @@ class ChatController extends GetxController {
       return;
     }
     d.state.value = 'edited';
+    persistDraft(d);
     final target = expenseTarget(d);
     Get.toNamed('/expense', arguments: {
       'amount': d.amount,
@@ -1522,7 +1660,11 @@ class _ChatPanelState extends State<ChatPanel> {
     super.initState();
     _chat = ensureChat();
     _workers.addAll([
-      ever(_chat.messages, (_) => _toBottom()),
+      ever(_chat.messages, (_) {
+        // Pesan lama disisipkan di atas: jangan loncat ke bawah.
+        if (_chat.prepending) return;
+        _toBottom();
+      }),
       // Gelembung "berpikir" muncul setelah pesan pengguna tersimpan →
       // gulir lagi agar tidak tertutup.
       ever<bool>(_chat.sending, (v) {
@@ -1532,6 +1674,7 @@ class _ChatPanelState extends State<ChatPanel> {
       // memang sedang di bawah (tidak menarik paksa saat membaca riwayat).
       ever(_chat.steps, (_) => _toBottom(onlyIfNearBottom: true)),
     ]);
+    _scroll.addListener(_maybeLoadOlder);
     _focus.addListener(() {
       if (_focus.hasFocus) widget.onActivate?.call();
       if (mounted) setState(() {});
@@ -1540,6 +1683,32 @@ class _ChatPanelState extends State<ChatPanel> {
       WidgetsBinding.instance
           .addPostFrameCallback((_) => _chat.send(widget.initialPrompt!));
     }
+  }
+
+  /// Dekat batas atas → muat halaman lebih lama, lalu pertahankan posisi
+  /// baca (offset digeser sebesar tinggi yang ditambahkan di atas).
+  Future<void> _maybeLoadOlder() async {
+    if (!_canScroll || !_chat.hasOlder.value || _chat.prepending) return;
+    final pos = _scroll.position;
+    if (pos.pixels > 240) return;
+    final oldMax = pos.maxScrollExtent;
+    final oldPixels = pos.pixels;
+    await _chat.loadOlder();
+    if (!_chat.prepending) return;
+    void restore() {
+      if (!mounted || !_canScroll) return;
+      final p = _scroll.position;
+      p.jumpTo(oldPixels + (p.maxScrollExtent - oldMax));
+    }
+
+    // Dua frame: tinggi item baru baru diketahui setelah dibangun.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      restore();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        restore();
+        _chat.prepending = false;
+      });
+    });
   }
 
   /// Saat transisi, daftar pesan lama & baru bisa sebentar menempel ke
@@ -1802,6 +1971,15 @@ class _ChatPanelState extends State<ChatPanel> {
           ),
           Row(children: [
             Flexible(child: ModelChip(chat: _chat)),
+            Obx(() => IconButton(
+                  tooltip: 'Pengaturan chat',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 20,
+                  onPressed: _chat.sending.value
+                      ? null
+                      : () => showChatSettings(_chat),
+                  icon: Icon(Icons.tune_rounded, color: c.textMuted),
+                )),
             const Spacer(),
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _input,
@@ -2112,6 +2290,96 @@ String prettyModel(String id) => id
     .map((p) => p[0].toUpperCase() + p.substring(1))
     .join(' ');
 
+/// Pengaturan cepat dari ruang chat: parser lokal, API key & tes koneksi.
+Future<void> showChatSettings(ChatController chat) =>
+    showAppSheet<void>(_ChatSettingsSheet(chat));
+
+class _ChatSettingsSheet extends StatefulWidget {
+  const _ChatSettingsSheet(this.chat);
+  final ChatController chat;
+  @override
+  State<_ChatSettingsSheet> createState() => _ChatSettingsSheetState();
+}
+
+class _ChatSettingsSheetState extends State<_ChatSettingsSheet> {
+  bool? _hasKey;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.chat.loadLocalFirst();
+    _loadKey();
+  }
+
+  Future<void> _loadKey() async {
+    final chat = widget.chat;
+    final p = chat.provider.value;
+    final k = (await AiConfig.key(p.id)) ?? '';
+    final ok =
+        k.isNotEmpty || (p.isCustom && chat.customBaseUrl.value.isNotEmpty);
+    if (mounted) setState(() => _hasKey = ok);
+  }
+
+  Future<void> _editKey() async {
+    // Dialog yang sama dengan Pengaturan: pilih penyedia, isi key, Tes koneksi.
+    await Get.dialog<bool>(const ApiKeyDialog(), barrierDismissible: false);
+    await _loadKey();
+    // Daftar model bergantung pada penyedia/key → muat ulang bila perlu.
+    await widget.chat.loadModels(force: true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final chat = widget.chat;
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 4, 4, 12),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: Text('Pengaturan chat',
+              style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary)),
+        ),
+      ),
+      Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: c.surface,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: c.border),
+        ),
+        child: Column(children: [
+          Obx(() => SettingsTile(
+                icon: Icons.offline_bolt_outlined,
+                tint: const Color(0xFF10B981),
+                title: 'Parser lokal dulu',
+                subtitle: chat.localFirst.value
+                    ? 'Kalimat sederhana dicatat tanpa AI (label "Lokal")'
+                    : 'Mati: semua pesan dipahami AI',
+                trailing: Switch.adaptive(
+                    value: chat.localFirst.value,
+                    onChanged: chat.setLocalFirst),
+                onTap: () => chat.setLocalFirst(!chat.localFirst.value),
+              )),
+          Divider(height: 1, thickness: 1, indent: 60, color: c.border),
+          Obx(() => SettingsTile(
+                icon: Icons.key_rounded,
+                tint: const Color(0xFFF59E0B),
+                title: 'API key & tes koneksi',
+                subtitle: '${chat.provider.value.name} · '
+                    '${_hasKey == null ? '…' : (_hasKey! ? 'tersimpan aman' : 'belum diatur')}',
+                onTap: _editKey,
+              )),
+        ]),
+      ),
+      const SizedBox(height: 8),
+    ]);
+  }
+}
+
 class ModelChip extends StatelessWidget {
   const ModelChip({super.key, required this.chat});
   final ChatController chat;
@@ -2268,7 +2536,10 @@ class DraftCard extends StatelessWidget {
       final isExpense = d.kind == 'expense' && d.action != 'delete';
       final target = isExpense ? chat.expenseTarget(d) : null;
       final pocket = core.pocketOf(target?.pocket);
-      if (d.action == 'create' && isExpense && pocket != null) {
+      if (st == 'saved' && isExpense && d.legs != null) {
+        // Sudah tersimpan: tampilkan rincian aktual, bukan hitung ulang.
+        parts = d.legs!;
+      } else if (d.action == 'create' && isExpense && pocket != null) {
         final r = allocate(
             amount: d.amount,
             single: target!.single != null,
@@ -2279,7 +2550,8 @@ class DraftCard extends StatelessWidget {
               'main': core.main.value
             },
             order: pocket.plan.fundingOrder,
-            allowMainOverdraft: pocket.plan.allowMainOverdraft);
+            allowMainOverdraft: pocket.plan.allowMainOverdraft,
+            savingsAbsorbs: core.savingsMinus.value && target.single == null);
         parts = r.isShortage
             ? {}
             : {for (final l in r.legs) l.walletCode: l.amount};
@@ -2297,6 +2569,7 @@ class DraftCard extends StatelessWidget {
         if (r != null) {
           d.pocket = r;
           d.state.refresh();
+          chat.persistDraft(d);
         }
       }
 

@@ -23,6 +23,11 @@ AllocationResult allocate({
   required Map<String, int> balances,
   required List<String> order,
   required bool allowMainOverdraft,
+
+  /// Skema "Tabungan boleh minus": setelah jatah habis, Tabungan menanggung
+  /// SISA pengeluaran (saldo bisa negatif) dan Utama tidak disentuh. Hanya
+  /// berlaku untuk mode auto; pilihan dompet manual (single) tetap ketat.
+  bool savingsAbsorbs = false,
 }) {
   if (single) {
     final bal = balances[targetWallet] ?? 0;
@@ -36,6 +41,12 @@ AllocationResult allocate({
   var seq = 0;
   for (final code in order) {
     if (rest <= 0) break;
+    if (savingsAbsorbs && code == 'main') continue;
+    if (savingsAbsorbs && code == 'savings') {
+      legs.add(Leg(code, rest, _roleFor(code), seq++));
+      rest = 0;
+      break;
+    }
     final take = math.min(rest, math.max(0, balances[code] ?? 0));
     if (take > 0) {
       legs.add(Leg(code, take, _roleFor(code), seq++));

@@ -199,6 +199,16 @@ class QueryRepo {
   Future<String> saveMessage(String session, String role, String text,
       {String? payload}) async {
     final id = '${DateTime.now().microsecondsSinceEpoch}$role';
+    // Sesi bisa hilang (pulihkan backup / reset menghapus ai_sessions) saat
+    // controller chat masih memegang id lama → buat ulang, jangan gagal FK.
+    await db.insert(
+        'ai_sessions',
+        {
+          'id': session,
+          'title': 'Asisten Jatah',
+          'created_at': DateTime.now().millisecondsSinceEpoch
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore);
     await db.insert('ai_messages', {
       'id': id,
       'session_id': session,
@@ -211,13 +221,20 @@ class QueryRepo {
     return id;
   }
 
+  Future<void> updatePayload(String id, String? payload) =>
+      db.update('ai_messages', {'payload_json': payload},
+          where: 'id=?', whereArgs: [id]);
+
   Future<void> deleteMessage(String id) =>
       db.delete('ai_messages', where: 'id=?', whereArgs: [id]);
 
-  Future<List<DbRow>> lastMessages(String session, {int limit = 30}) async {
+  /// [limit] pesan terakhir; [before] (created_at) = halaman yang lebih lama.
+  Future<List<DbRow>> lastMessages(String session,
+      {int limit = 30, int? before}) async {
     final r = await db.query('ai_messages',
-        where: 'session_id=?',
-        whereArgs: [session],
+        where:
+            before == null ? 'session_id=?' : 'session_id=? AND created_at<?',
+        whereArgs: [session, if (before != null) before],
         orderBy: 'created_at DESC',
         limit: limit);
     return r.reversed.toList();

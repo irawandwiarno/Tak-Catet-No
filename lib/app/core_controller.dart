@@ -132,6 +132,18 @@ class CoreController extends GetxController with WidgetsBindingObserver {
         ? ThemeMode.light
         : (t == 'dark' ? ThemeMode.dark : ThemeMode.system);
     privacy.value = (await engine.getSetting('privacy_blur')) == 'true';
+    savingsMinus.value = (await engine.getSetting(JatahEngine.shortfallKey)) ==
+        JatahEngine.shortfallSavingsMinus;
+  }
+
+  /// Skema bila jatah & Tabungan habis: false = ambil dari Utama (default),
+  /// true = Tabungan boleh minus (Utama tidak disentuh).
+  final savingsMinus = false.obs;
+
+  Future<void> setSavingsMinus(bool v) async {
+    savingsMinus.value = v;
+    await engine.setSetting(JatahEngine.shortfallKey,
+        v ? JatahEngine.shortfallSavingsMinus : 'main');
   }
 
   Future<void> setTheme(ThemeMode m) async {

@@ -63,7 +63,10 @@ class BackupCodec {
       info.appendRow([TextCellValue(k), _cell(data[k])]);
     }
 
-    for (final t in JatahEngine.backupTables) {
+    for (final t in [
+      ...JatahEngine.backupTables,
+      ...JatahEngine.chatTables.where(data.containsKey)
+    ]) {
       final rows = ((data[t] as List?) ?? const []).cast<Map>();
       final sheet = x[t];
       final cols =
@@ -138,8 +141,9 @@ class BackupCodec {
         out[k] = row.length > 1 ? _value(row[1]?.value) : null;
       }
     }
-    for (final t in JatahEngine.backupTables) {
+    for (final t in [...JatahEngine.backupTables, ...JatahEngine.chatTables]) {
       final sheet = x.tables[t];
+      if (sheet == null && JatahEngine.chatTables.contains(t)) continue;
       if (sheet == null || sheet.rows.isEmpty) {
         out[t] = <Map<String, Object?>>[];
         continue;
@@ -167,8 +171,9 @@ class BackupService {
   final JatahEngine engine;
 
   /// Mengembalikan nama file bila tersimpan, null bila dibatalkan.
-  Future<String?> export(BackupFormat format) async {
-    final data = await engine.exportData();
+  Future<String?> export(BackupFormat format,
+      {bool includeChat = false}) async {
+    final data = await engine.exportData(includeChat: includeChat);
     final stamp = ymd(DateTime.now());
     final (name, bytes, mime) = switch (format) {
       BackupFormat.json => (

@@ -45,6 +45,41 @@ void main() {
     expect(x.tables[BackupCodec.readableSheet]!.maxRows, greaterThan(1));
   });
 
+  test('Backup dengan riwayat chat (Excel & JSON) pulih utuh', () async {
+    final (e, _) = await makeEngine(DateTime(2026, 11, 30, 8));
+    await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await e.db.insert('ai_sessions',
+        {'id': 'default', 'title': 'Asisten Jatah', 'created_at': now});
+    await e.db.insert('ai_messages', {
+      'id': 'm1',
+      'session_id': 'default',
+      'role': 'assistant',
+      'content': 'Catat makan 15k. Simpan?',
+      'payload_json': '{"drafts":[{"kind":"expense","amount":15000}]}',
+      'status': 'ok',
+      'created_at': now,
+    });
+    final original = await e.exportData(includeChat: true);
+    for (final format in BackupFormat.values) {
+      final bytes = format == BackupFormat.excel
+          ? BackupCodec.encodeExcel(original)
+          : BackupCodec.encodeJson(original);
+      final decoded = format == BackupFormat.excel
+          ? BackupCodec.decodeExcel(bytes)
+          : BackupCodec.decodeJson(bytes);
+      await e.db.delete('ai_messages');
+      await e.db.delete('ai_sessions');
+      await e.restoreData(decoded);
+      final rows = await e.db.query('ai_messages');
+      expect(rows.single['content'], 'Catat makan 15k. Simpan?',
+          reason: '$format');
+      expect(rows.single['payload_json'], contains('15000'), reason: '$format');
+    }
+    // Backup tanpa chat tidak memuat tabel chat.
+    expect((await e.exportData()).containsKey('ai_messages'), isFalse);
+  });
+
   test('File bukan backup ditolak', () {
     final x = Excel.createExcel();
     expect(() => BackupCodec.decodeExcel(x.encode()!),

@@ -44,6 +44,20 @@ class SettingsController extends GetxController {
     await core.engine.setSetting('ai_enabled', v.toString());
   }
 
+  Future<void> pickShortfall() async {
+    final r = await showChoiceSheet<String>(
+      title: 'Jika jatah & tabungan habis',
+      selected: core.savingsMinus.value ? 'savings_minus' : 'main',
+      options: const [
+        ChoiceOption(
+            'main', 'Ambil dari Utama', 'Jatah → Tabungan → Utama (bawaan)'),
+        ChoiceOption('savings_minus', 'Tabungan boleh minus',
+            'Sisa dibebankan ke Tabungan; Utama tidak disentuh'),
+      ],
+    );
+    if (r != null) await core.setSavingsMinus(r == 'savings_minus');
+  }
+
   Future<void> editKey() async {
     final result = await Get.dialog<bool>(
       const ApiKeyDialog(),
@@ -70,10 +84,12 @@ class SettingsController extends GetxController {
   late final _backup = BackupService(core.engine);
 
   Future<void> exportBackup() async {
-    final format = await showAppSheet<BackupFormat>(const _ExportSheet());
-    if (format == null) return;
+    final choice =
+        await showAppSheet<(BackupFormat, bool)>(const _ExportSheet());
+    if (choice == null) return;
+    final (format, includeChat) = choice;
     try {
-      final name = await _backup.export(format);
+      final name = await _backup.export(format, includeChat: includeChat);
       if (name != null) AppToast.success('Backup tersimpan: $name');
     } catch (e) {
       AppToast.error('Gagal menyimpan backup: $e');
@@ -90,10 +106,12 @@ class SettingsController extends GetxController {
     }
     if (data == null) return;
     final txCount = (data['transactions'] as List?)?.length ?? 0;
+    final chatCount = (data['ai_messages'] as List?)?.length ?? 0;
     final at = DateTime.tryParse('${data['exported_at']}');
     final ok = await confirmDialog(
         'Pulihkan backup?',
-        'Backup${at == null ? '' : ' ${fmtDate(at)}'} berisi $txCount transaksi. '
+        'Backup${at == null ? '' : ' ${fmtDate(at)}'} berisi $txCount transaksi'
+            '${chatCount > 0 ? ' dan $chatCount pesan chat' : ' (tanpa riwayat chat)'}. '
             'Semua data saat ini akan DIGANTI. Pastikan kamu sudah export backup terbaru.',
         ok: 'Pulihkan',
         danger: true);
@@ -102,6 +120,9 @@ class SettingsController extends GetxController {
       await core.engine.restoreData(data);
       await core.loadSettings();
       await core.refresh();
+      if (Get.isRegistered<ChatController>()) {
+        await Get.find<ChatController>().reload();
+      }
       AppToast.success('Backup dipulihkan');
     } catch (e) {
       AppToast.error('$e');
@@ -115,6 +136,9 @@ class SettingsController extends GetxController {
     if (ok != true) return;
     await core.engine.resetAll();
     await core.refresh(roll: false);
+    if (Get.isRegistered<ChatController>()) {
+      await Get.find<ChatController>().reload();
+    }
     Get.offAllNamed('/onboarding');
   }
 
@@ -168,6 +192,17 @@ class SettingsPage extends StatelessWidget {
                 onTap: () => Get.toNamed('/settings/plan'),
               );
             }),
+          ]),
+          SettingsGroup(label: 'Pengeluaran', children: [
+            Obx(() => SettingsTile(
+                  icon: Icons.account_balance_wallet_outlined,
+                  tint: WalletMeta.savings.color,
+                  title: 'Jika jatah & tabungan habis',
+                  subtitle: core.savingsMinus.value
+                      ? 'Tabungan boleh minus (Utama tidak disentuh)'
+                      : 'Ambil dari Utama',
+                  onTap: s.pickShortfall,
+                )),
           ]),
           SettingsGroup(label: 'Tampilan', children: [
             SettingsTile(
@@ -402,8 +437,14 @@ class _ResetDialogState extends State<_ResetDialog> {
 }
 
 /// Pilihan format export backup.
-class _ExportSheet extends StatelessWidget {
+class _ExportSheet extends StatefulWidget {
   const _ExportSheet();
+  @override
+  State<_ExportSheet> createState() => _ExportSheetState();
+}
+
+class _ExportSheetState extends State<_ExportSheet> {
+  bool _includeChat = false;
 
   @override
   Widget build(BuildContext context) {
@@ -415,7 +456,7 @@ class _ExportSheet extends StatelessWidget {
           tint: tint,
           title: title,
           subtitle: sub,
-          onTap: () => Get.back(result: f),
+          onTap: () => Get.back(result: (f, _includeChat)),
         );
     return Column(mainAxisSize: MainAxisSize.min, children: [
       Padding(
@@ -450,6 +491,17 @@ class _ExportSheet extends StatelessWidget {
               'JSON (.json)',
               'Ringkas, untuk backup penuh'),
         ]),
+      ),
+      Material(
+        color: Colors.transparent,
+        child: SwitchListTile(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+          title: Text('Sertakan riwayat chat',
+              style: TextStyle(color: c.textPrimary)),
+          subtitle: const Text('Percakapan & kartu draft ikut disimpan'),
+          value: _includeChat,
+          onChanged: (v) => setState(() => _includeChat = v),
+        ),
       ),
       const SizedBox(height: 8),
     ]);

@@ -24,6 +24,11 @@ class JatahEngine {
   final Database db;
   final DateTime Function() now;
   static const _uuid = Uuid();
+
+  /// Kunci setting: dana yang dipakai bila jatah & Tabungan habis.
+  /// 'main' (default) = ambil dari Utama; 'savings_minus' = Tabungan minus.
+  static const shortfallKey = 'shortfall_mode';
+  static const shortfallSavingsMinus = 'savings_minus';
   static const _tables = [
     'wallets',
     'categories',
@@ -480,10 +485,13 @@ class JatahEngine {
       required String localDate,
       String? periodId,
       String? note,
-      bool allowNegative = false}) async {
+      bool allowNegative = false,
+      bool allowSavingsNegative = false}) async {
     final bal = await _bal(txn, wallet);
     final nb = dir == 'in' ? bal + amount : bal - amount;
-    if (nb < 0 && !(wallet == 'main' && allowNegative)) {
+    if (nb < 0 &&
+        !(wallet == 'main' && allowNegative) &&
+        !(wallet == 'savings' && allowSavingsNegative)) {
       throw EngineException(
           'Saldo $wallet tidak cukup (kurang ${Money.fmt(-nb)})');
     }
@@ -657,8 +665,12 @@ class JatahEngine {
           limit: 1);
       if (pr.isNotEmpty) periodId = pr.first['id'] as String;
     }
-    // Auto: jatah ini → Tabungan → Utama. Jatah lain tidak disentuh.
+    // Auto: jatah ini → Tabungan → Utama (atau Tabungan minus, sesuai
+    // pengaturan). Jatah lain tidak disentuh.
+    final savingsMinus =
+        (await getSetting(shortfallKey, ex: txn)) == shortfallSavingsMinus;
     final alloc = allocate(
+        savingsAbsorbs: savingsMinus && !single,
         amount: d.amount,
         single: single,
         targetWallet: d.walletCode,
@@ -693,7 +705,8 @@ class JatahEngine {
           localDate: ld,
           periodId: periodId,
           note: d.note,
-          allowNegative: plan.allowMainOverdraft);
+          allowNegative: plan.allowMainOverdraft,
+          allowSavingsNegative: savingsMinus && !single);
     }
     await _recomputePeriod(txn, periodId);
     return PostResult.ok(txId, legs: alloc.legs, rollover: report);
@@ -1313,8 +1326,11 @@ class JatahEngine {
   /// Nama tabel yang ikut backup (urutan aman untuk insert).
   static List<String> get backupTables => List.unmodifiable(_tables);
 
+  /// Tabel riwayat chat: opsional di backup (sesi dulu, baru pesan).
+  static const chatTables = ['ai_sessions', 'ai_messages'];
+
   /// Data backup mentah: metadata + baris tiap tabel. Dipakai JSON & Excel.
-  Future<Map<String, Object?>> exportData() async {
+  Future<Map<String, Object?>> exportData({bool includeChat = false}) async {
     final out = <String, Object?>{
       'schema_version': 2,
       'exported_at': now().toIso8601String(),
@@ -1322,6 +1338,11 @@ class JatahEngine {
     };
     for (final t in _tables) {
       out[t] = await db.query(t, orderBy: 'rowid');
+    }
+    if (includeChat) {
+      for (final t in chatTables) {
+        out[t] = await db.query(t, orderBy: 'rowid');
+      }
     }
     return out;
   }
@@ -1376,6 +1397,15 @@ class JatahEngine {
         final rows = (data[t] as List?) ?? const [];
         for (final r in rows) {
           await txn.insert(t, Map<String, Object?>.from(r as Map));
+        }
+      }
+      // Riwayat chat (hanya bila backup memuatnya). related_tx_id selalu
+      // null di data kami, tapi bersihkan agar tidak melanggar FK.
+      for (final t in chatTables) {
+        for (final r in (data[t] as List?) ?? const []) {
+          final row = Map<String, Object?>.from(r as Map);
+          if (t == 'ai_messages') row['related_tx_id'] = null;
+          await txn.insert(t, row);
         }
       }
     });
