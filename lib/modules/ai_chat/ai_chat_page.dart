@@ -686,7 +686,10 @@ class ChatController extends GetxController {
           systemExtra: _receiptRules,
           receiptText: ocr);
     } catch (e) {
-      await _say('Gagal membaca struk: $e', error: true);
+      // Detail teknis (mis. stack trace Java) hanya ke log, bukan ke chat.
+      debugPrint('scanReceipt error: $e');
+      await _say('Gagal membaca struk. Coba foto ulang dengan cahaya cukup.',
+          error: true);
     } finally {
       _requestToken = null;
       sending.value = false;
