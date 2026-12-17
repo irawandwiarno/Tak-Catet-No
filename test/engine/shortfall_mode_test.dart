@@ -62,4 +62,46 @@ void main() {
         occurredAt: clock.t));
     expect(strict.ok, isFalse);
   });
+
+  test(
+      'Rollover tetap jalan saat Tabungan minus: sisa jatah masuk ke Tabungan '
+      'yang masih negatif, lalu jatah diisi ulang dari Utama', () async {
+    final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+    await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
+    await e.setSetting(
+        JatahEngine.shortfallKey, JatahEngine.shortfallSavingsMinus);
+
+    // Hari 1: jatah 30k habis + Tabungan minus 10k.
+    var res =
+        await e.postExpense(ExpenseDraft(amount: 40000, occurredAt: clock.t));
+    expect(res.ok, isTrue);
+    expect((await e.balances())['savings'], -10000);
+
+    // Hari 2: jatah diisi lagi, belanja 27k → sisa 3k.
+    clock.t = DateTime(2026, 12, 1, 8);
+    await e.ensureUpToNow();
+    res = await e.postExpense(ExpenseDraft(amount: 27000, occurredAt: clock.t));
+    expect(res.ok, isTrue);
+    final mainBefore = (await e.balances())['main']!;
+
+    // Hari 3: sisa 3k masuk Tabungan (-10k → -7k), jatah diisi 30k dari Utama.
+    clock.t = DateTime(2026, 12, 2, 8);
+    final rep = await e.ensureUpToNow();
+    expect(rep.steps, isNotEmpty);
+    await expectBalances(e,
+        savings: -7000, allowance: 30000, main: mainBefore - 30000);
+  });
+
+  test('Pemasukan ke Utama yang overdraft tidak ditolak', () async {
+    final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+    await e.completeOnboarding(capital: 30000, plan: dailyPlan());
+    await e.db.update('budget_plans', {'allow_main_overdraft': 1});
+    final res =
+        await e.postExpense(ExpenseDraft(amount: 50000, occurredAt: clock.t));
+    expect(res.ok, isTrue);
+    final main0 = (await e.balances())['main']!;
+    expect(main0, lessThan(0));
+    await e.addIncome(wallet: 'main', amount: 5000);
+    expect((await e.balances())['main'], main0 + 5000);
+  });
 }

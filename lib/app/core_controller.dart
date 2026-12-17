@@ -169,9 +169,16 @@ class CoreController extends GetxController with WidgetsBindingObserver {
     }
     try {
       if (roll) {
-        final rep = await engine.ensureUpToNow();
-        clockBlocked.value = rep.blocked;
-        if (rep.steps.length > 1 || rep.skipped > 0) pendingReport.value = rep;
+        // Rollover gagal tidak boleh menghalangi tampilan saldo.
+        try {
+          final rep = await engine.ensureUpToNow();
+          clockBlocked.value = rep.blocked;
+          if (rep.steps.length > 1 || rep.skipped > 0) {
+            pendingReport.value = rep;
+          }
+        } catch (e) {
+          debugPrint('rollover error: $e');
+        }
       }
       final b = await engine.balances();
       main.value = b['main'] ?? 0;

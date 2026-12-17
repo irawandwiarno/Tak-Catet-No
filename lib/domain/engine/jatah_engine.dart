@@ -489,7 +489,11 @@ class JatahEngine {
       bool allowSavingsNegative = false}) async {
     final bal = await _bal(txn, wallet);
     final nb = dir == 'in' ? bal + amount : bal - amount;
-    if (nb < 0 &&
+    // Hanya uang keluar yang bisa ditolak. Uang masuk ke dompet yang sedang
+    // minus (Tabungan minus / Utama overdraft) selalu diterima: menolaknya
+    // membuat rollover gagal & seluruh transaksi malam itu batal.
+    if (dir == 'out' &&
+        nb < 0 &&
         !(wallet == 'main' && allowNegative) &&
         !(wallet == 'savings' && allowSavingsNegative)) {
       throw EngineException(
