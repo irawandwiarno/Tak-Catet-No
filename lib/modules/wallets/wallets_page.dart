@@ -29,8 +29,12 @@ class WalletsPage extends StatelessWidget {
         return ListView(
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 100),
             children: [
-              const Text('Dompet',
-                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
+              Text('Dompet',
+                  style: TextStyle(
+                      fontSize: AppText.page,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -.5,
+                      color: c.textPrimary)),
               const SizedBox(height: 16),
               Text('Kekayaan total',
                   style: TextStyle(color: c.textSecondary, fontSize: 13)),
@@ -429,7 +433,7 @@ class _WalletHero extends StatelessWidget {
                 const SizedBox(height: 6),
                 Text(label,
                     style: TextStyle(
-                        fontSize: 12.5,
+                        fontSize: 13,
                         fontWeight: FontWeight.w500,
                         color: c.textSecondary)),
               ]),
@@ -464,7 +468,7 @@ class _WalletHero extends StatelessWidget {
           const SizedBox(width: 10),
           Text('Saldo ${meta.name}',
               style: TextStyle(
-                  fontSize: 13.5,
+                  fontSize: 14,
                   fontWeight: FontWeight.w500,
                   color: c.textSecondary)),
         ]),
@@ -482,7 +486,7 @@ class _WalletHero extends StatelessWidget {
         const SizedBox(height: 4),
         Text(balance < 0 ? 'Minus ${Money.fmt(-balance)} · $caption' : caption,
             style: TextStyle(
-                fontSize: 12.5, color: balance < 0 ? c.danger : c.textMuted)),
+                fontSize: 13, color: balance < 0 ? c.danger : c.textMuted)),
         const SizedBox(height: 14),
         Row(children: [
           action(Icons.add_rounded, 'Tambah',
@@ -906,7 +910,7 @@ class _TransferViewState extends State<_TransferView> {
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text('Transfer',
             style: TextStyle(
-                fontSize: 19,
+                fontSize: 18,
                 fontWeight: FontWeight.w700,
                 color: c.textPrimary)),
         const SizedBox(height: 14),
@@ -1244,7 +1248,7 @@ class _BeforeAfter extends StatelessWidget {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(warn!,
-                    style: TextStyle(fontSize: 12.5, color: c.danger)),
+                    style: TextStyle(fontSize: 13, color: c.danger)),
               ),
             ]),
           ),
@@ -1260,13 +1264,12 @@ class _PrimaryButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     return FilledButton(
       onPressed: onPressed,
       style: FilledButton.styleFrom(
         minimumSize: const Size.fromHeight(52),
         backgroundColor: c.accent,
-        foregroundColor: dark ? const Color(0xFF0B0F14) : Colors.white,
+        foregroundColor: c.onAccent,
         disabledBackgroundColor: c.surfaceAlt,
         disabledForegroundColor: c.textMuted,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),

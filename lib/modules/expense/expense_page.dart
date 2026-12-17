@@ -118,7 +118,9 @@ class ExpenseController extends GetxController {
         'savings': core.savings.value,
         'main': core.main.value,
       },
-      order: pk.plan.fundingOrder,
+      order: pk.plan.fundingOrderOn(
+          effectiveDate(occurredAt, pk.plan.boundaryHour),
+          pk.period?.startDate),
       allowMainOverdraft: pk.plan.allowMainOverdraft,
       savingsAbsorbs: core.savingsMinus.value && target == null,
     );
@@ -290,7 +292,7 @@ class PocketPicker extends StatelessWidget {
                     children: [
                       Text(p.name,
                           style: TextStyle(
-                              fontSize: 13.5,
+                              fontSize: 14,
                               fontWeight: FontWeight.w600,
                               color: c.textPrimary)),
                       MoneyText(p.balance,
@@ -314,8 +316,7 @@ class ExpensePage extends StatelessWidget {
     final e = Get.find<ExpenseController>();
     final core = e.core;
     final c = AppColors.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final onAccent = dark ? const Color(0xFF0B0F14) : Colors.white;
+    final onAccent = c.onAccent;
 
     Widget label(String t) => Padding(
           padding: const EdgeInsets.fromLTRB(4, 22, 4, 10),
@@ -380,7 +381,7 @@ class ExpensePage extends StatelessWidget {
                   for (final cat in cats)
                     _CategoryItem(
                       icon: iconFor(cat['icon'] as String),
-                      color: Color(cat['color'] as int),
+                      color: tinted(Color(cat['color'] as int)),
                       name: cat['name'] as String,
                       selected: sel == cat['id'],
                       onTap: () => e.setCategory(cat['id'] as String),
@@ -580,18 +581,25 @@ class _HeroAmount extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
-    const style = TextStyle(fontSize: 40, fontWeight: FontWeight.w700);
+    const style =
+        TextStyle(fontSize: AppText.hero, fontWeight: FontWeight.w700);
     return Column(children: [
-      TextField(
+      // "Rp" kecil menempel di kiri angka; keduanya di tengah sebagai satu
+      // kesatuan (IntrinsicWidth membuat field selebar isinya).
+      Center(
+          child: IntrinsicWidth(
+              child: TextField(
         controller: e.amountCtrl,
         autofocus: e.amount.value == 0,
         keyboardType: TextInputType.number,
         inputFormatters: [ThousandsFormatter()],
-        textAlign: TextAlign.center,
         style: style.copyWith(color: c.textPrimary, letterSpacing: -.8),
         decoration: InputDecoration(
           prefixText: 'Rp ',
-          prefixStyle: style.copyWith(color: c.textMuted),
+          prefixStyle: TextStyle(
+              fontSize: AppText.heading,
+              fontWeight: FontWeight.w600,
+              color: c.textMuted),
           hintText: '0',
           hintStyle: style.copyWith(color: c.border),
           filled: false,
@@ -601,7 +609,7 @@ class _HeroAmount extends StatelessWidget {
           contentPadding: const EdgeInsets.symmetric(vertical: 4),
         ),
         onChanged: (s) => e.amount.value = Money.parseDigits(s) ?? 0,
-      ),
+      ))),
       Obx(() {
         e.core.tick.value;
         final pk = e.selectedPocket;
@@ -646,7 +654,7 @@ class _AmountPills extends StatelessWidget {
               child: Center(
                 child: Text(Money.short(_values[i]).replaceFirst('Rp', ''),
                     style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 14,
                         fontWeight: FontWeight.w600,
                         color: c.textSecondary)),
               ),
@@ -703,7 +711,7 @@ class _CategoryItem extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-                fontSize: 11.5,
+                fontSize: 12,
                 height: 1.2,
                 fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
                 color: selected ? c.textPrimary : c.textSecondary)),
@@ -727,7 +735,7 @@ class _FundingPreview extends StatelessWidget {
           e.source.value == 'auto'
               ? 'Dipakai berurutan: $name → Tabungan → Utama'
               : 'Hanya dari ${e.source.value == 'pocket' ? name : WalletMeta.of(e.source.value).name}',
-          style: TextStyle(fontSize: 12.5, color: c.textMuted));
+          style: TextStyle(fontSize: 13, color: c.textMuted));
     }
     if (p.isShortage) {
       return Container(
@@ -764,11 +772,11 @@ class _FundingPreview extends StatelessWidget {
                     shape: BoxShape.circle)),
             const SizedBox(width: 6),
             Text(WalletMeta.of(l.walletCode).name,
-                style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+                style: TextStyle(fontSize: 13, color: c.textSecondary)),
             const SizedBox(width: 6),
             MoneyText(l.amount,
                 style: TextStyle(
-                    fontSize: 12.5,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
                     color: c.textPrimary)),
           ]),

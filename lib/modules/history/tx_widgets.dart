@@ -177,7 +177,7 @@ class SummaryCard extends StatelessWidget {
                   const SizedBox(width: 6),
                   Text(rangeText,
                       style: TextStyle(
-                          fontSize: 12.5,
+                          fontSize: 13,
                           fontWeight: FontWeight.w600,
                           color: fg)),
                   Icon(Icons.keyboard_arrow_down_rounded, size: 18, color: fg),
@@ -230,7 +230,7 @@ List<Widget> groupedByDate(BuildContext context, List<DbRow> rows,
         if (total > 0)
           MoneyText(-total,
               style: TextStyle(
-                  fontSize: 12.5,
+                  fontSize: 13,
                   fontWeight: FontWeight.w500,
                   color: c.textMuted)),
       ]),
@@ -288,7 +288,7 @@ Widget _leading(DbRow r, AppColors c) {
     col = c.success;
   } else if (r['cicon'] != null) {
     icon = iconFor(r['cicon'] as String);
-    col = Color(r['ccolor'] as int);
+    col = tinted(Color(r['ccolor'] as int));
   } else {
     icon = Icons.tune_rounded;
     col = c.textSecondary;
@@ -320,7 +320,7 @@ class _Tag extends StatelessWidget {
           borderRadius: BorderRadius.circular(6)),
       child: Text(text,
           style: TextStyle(
-              fontSize: 10.5,
+              fontSize: 11,
               fontWeight: FontWeight.w600,
               letterSpacing: .3,
               color: col)),
@@ -376,7 +376,7 @@ class _Row extends StatelessWidget {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style:
-                                TextStyle(fontSize: 12.5, color: c.textMuted)),
+                                TextStyle(fontSize: 13, color: c.textMuted)),
                       ),
                     if (tags.isNotEmpty) Wrap(children: tags),
                   ]),
@@ -565,12 +565,12 @@ Future<void> showTxDetail(String id) async {
           SizedBox(
             width: 90,
             child: Text(label,
-                style: TextStyle(fontSize: 13.5, color: c.textMuted)),
+                style: TextStyle(fontSize: 14, color: c.textMuted)),
           ),
           Expanded(
             child: Text(value,
                 textAlign: TextAlign.right,
-                style: TextStyle(fontSize: 13.5, color: c.textPrimary)),
+                style: TextStyle(fontSize: 14, color: c.textPrimary)),
           ),
         ]),
       );
@@ -667,7 +667,7 @@ Future<void> showTxDetail(String id) async {
     if (locked)
       Text('Transaksi otomatis sistem. Koreksi lewat Transfer atau Saldo.',
           textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 12.5, color: c.textMuted))
+          style: TextStyle(fontSize: 13, color: c.textMuted))
     else
       Row(children: [
         if (type == 'expense' && status == 'posted') ...[

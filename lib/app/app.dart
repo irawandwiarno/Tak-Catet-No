@@ -40,12 +40,22 @@ class JatahApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final core = Get.find<CoreController>();
+    return Obx(() => _app(core, core.palette.value));
+  }
+
+  Widget _app(CoreController core, AppPalette palette) {
     return GetMaterialApp(
       title: 'Jatah',
       debugShowCheckedModeBanner: false,
-      theme: buildTheme(Brightness.light),
-      darkTheme: buildTheme(Brightness.dark),
+      theme: buildTheme(Brightness.light, palette),
+      darkTheme: buildTheme(Brightness.dark, palette),
       themeMode: core.themeMode.value,
+      // Warna dompet Utama mengikuti palet & mode terang/gelap aktif.
+      builder: (ctx, child) {
+        AppColors.current = AppColors.of(ctx);
+        WalletMeta.mainColor = AppColors.current.mainWallet;
+        return child ?? const SizedBox.shrink();
+      },
       initialRoute: initialRoute,
       defaultTransition: Transition.cupertino,
       transitionDuration: const Duration(milliseconds: 220),

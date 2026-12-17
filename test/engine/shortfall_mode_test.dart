@@ -104,4 +104,60 @@ void main() {
     await e.addIncome(wallet: 'main', amount: 5000);
     expect((await e.balances())['main'], main0 + 5000);
   });
+
+  group('Pengeluaran bertanggal mundur (lupa catat kemarin)', () {
+    test('Periode kemarin sudah ditutup → potong Tabungan, jatah hari ini utuh',
+        () async {
+      final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+      await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
+      // Hari 1 tidak belanja → sisa 30k disapu ke Tabungan malamnya.
+      clock.t = DateTime(2026, 12, 1, 8);
+      await e.ensureUpToNow();
+      final b0 = await e.balances();
+      expect(b0['savings'], 30000);
+      expect(b0['allowance'], 30000);
+
+      final res = await e.postExpense(ExpenseDraft(
+          amount: 12000, occurredAt: DateTime(2026, 11, 30, 19)));
+      expect(res.ok, isTrue);
+      expect(res.legs.map((l) => l.walletCode).toList(), ['savings']);
+      await expectBalances(e,
+          allowance: 30000, savings: 18000, main: b0['main']);
+    });
+
+    test('Tabungan kurang → sisanya dari Utama, jatah hari ini tetap utuh',
+        () async {
+      final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+      await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
+      clock.t = DateTime(2026, 12, 1, 8);
+      await e.ensureUpToNow();
+      final b0 = await e.balances();
+      final res = await e.postExpense(ExpenseDraft(
+          amount: 50000, occurredAt: DateTime(2026, 11, 30, 19)));
+      expect(res.ok, isTrue);
+      await expectBalances(e,
+          allowance: 30000, savings: 0, main: b0['main']! - 20000);
+    });
+
+    test('Kebijakan sisa "carryover" → jatah tetap dipakai dulu', () async {
+      final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+      await e.completeOnboarding(
+          capital: 1000000, plan: dailyPlan(leftover: 'carryover'));
+      clock.t = DateTime(2026, 12, 1, 8);
+      await e.ensureUpToNow();
+      final res = await e.postExpense(ExpenseDraft(
+          amount: 12000, occurredAt: DateTime(2026, 11, 30, 19)));
+      expect(res.ok, isTrue);
+      expect(res.legs.first.walletCode, 'allowance');
+    });
+
+    test('Masih periode yang sama (hari ini) → jatah dipakai dulu', () async {
+      final (e, clock) = await makeEngine(DateTime(2026, 11, 30, 8));
+      await e.completeOnboarding(capital: 1000000, plan: dailyPlan());
+      final res = await e.postExpense(ExpenseDraft(
+          amount: 12000, occurredAt: DateTime(2026, 11, 30, 7, 30)));
+      expect(res.ok, isTrue);
+      expect(res.legs.first.walletCode, 'allowance');
+    });
+  });
 }

@@ -226,6 +226,14 @@ class SettingsPage extends StatelessWidget {
                   )),
             ),
             Obx(() => SettingsTile(
+                  icon: Icons.color_lens_outlined,
+                  tint: core.palette.value.swatch,
+                  title: 'Warna',
+                  subtitle: core.palette.value.label,
+                  trailing: PaletteSwatches(
+                      value: core.palette.value, onChanged: core.setPalette),
+                )),
+            Obx(() => SettingsTile(
                   icon: Icons.visibility_off_outlined,
                   tint: const Color(0xFF64748B),
                   title: 'Mode privasi',
@@ -377,7 +385,7 @@ class _ResetDialogState extends State<_ResetDialog> {
             const SizedBox(height: 14),
             Text('Reset aplikasi?',
                 style: TextStyle(
-                    fontSize: 19,
+                    fontSize: 18,
                     fontWeight: FontWeight.w700,
                     color: c.textPrimary)),
             const SizedBox(height: 4),

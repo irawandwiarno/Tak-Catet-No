@@ -20,6 +20,10 @@ class StatsController extends GetxController {
   final calMonth =
       Rx<DateTime>(DateTime(DateTime.now().year, DateTime.now().month, 1));
 
+  /// Hari pertama pencatatan (periode jatah paling awal). Hari sebelum ini
+  /// tidak diberi penanda "aman" di kalender.
+  final trackStart = Rxn<DateTime>();
+
   @override
   void onInit() {
     super.onInit();
@@ -59,6 +63,12 @@ class StatsController extends GetxController {
   }
 
   Future<void> loadMonth() async {
+    if (trackStart.value == null) {
+      final r = await core.engine.db
+          .rawQuery('SELECT MIN(local_start_date) AS d FROM periods');
+      final d = r.first['d'] as String?;
+      if (d != null) trackStart.value = parseYmd(d);
+    }
     final m = calMonth.value;
     final f = ymd(DateTime(m.year, m.month, 1));
     final t = ymd(DateTime(m.year, m.month, daysInMonth(m.year, m.month)));
@@ -184,7 +194,7 @@ class StatsPage extends StatelessWidget {
                           width: 10,
                           height: 10,
                           decoration: BoxDecoration(
-                              color: Color(cat['color'] as int),
+                              color: tinted(Color(cat['color'] as int)),
                               shape: BoxShape.circle)),
                       const SizedBox(width: 8),
                       Expanded(child: Text(cat['name'] as String)),
@@ -206,7 +216,7 @@ class StatsPage extends StatelessWidget {
                                 : (cat['total'] as int) / s.total.value,
                             minHeight: 5,
                             backgroundColor: c.surfaceAlt,
-                            color: Color(cat['color'] as int))),
+                            color: tinted(Color(cat['color'] as int)))),
                   ]),
                 ),
               const SectionHeader('Insight'),
@@ -314,14 +324,18 @@ class _Heat extends StatelessWidget {
                   decoration: BoxDecoration(
                       color: spent == 0
                           ? c.surface
-                          : c.accent.withValues(alpha: .15 + .6 * ratio),
+                          : c.accent.withValues(alpha: .12 + .38 * ratio),
                       borderRadius: BorderRadius.circular(8),
                       border: isToday
                           ? Border.all(color: c.accent, width: 2)
                           : null),
                   child: Stack(alignment: Alignment.center, children: [
                     Text('$d',
-                        style: TextStyle(fontSize: 12, color: c.textPrimary)),
+                        style: TextStyle(
+                            fontSize: AppText.caption,
+                            fontWeight:
+                                isToday ? FontWeight.w700 : FontWeight.w400,
+                            color: c.textPrimary)),
                     if (over)
                       Positioned(
                           bottom: 3,
@@ -329,7 +343,8 @@ class _Heat extends StatelessWidget {
                     if (!over &&
                         spent == 0 &&
                         !date.isAfter(today) &&
-                        date.isAfter(DateTime(2020)))
+                        s.trackStart.value != null &&
+                        !date.isBefore(s.trackStart.value!))
                       Positioned(
                           bottom: 3,
                           child: Icon(Icons.circle,
@@ -356,10 +371,14 @@ class _Bars extends StatelessWidget {
     final start = s.rangeFrom.value;
     final n = math.min(s.days.value, 31);
     final first = addDays(s.rangeTo.value, -(n - 1));
-    final vals = [
+    // Minimal 7 slot: satu-dua hari data tidak jadi balok selebar layar.
+    final slots = math.max(n, 7);
+    final vals = <int?>[
+      for (var i = 0; i < slots - n; i++) null,
       for (var i = 0; i < n; i++) s.daily[ymd(addDays(first, i))] ?? 0
     ];
-    final maxV = math.max(math.max(budgetDay, 1), vals.fold(0, math.max));
+    final maxV = math.max(math.max(budgetDay, 1),
+        vals.fold<int>(0, (a, v) => math.max(a, v ?? 0)));
     const h = 120.0;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       SizedBox(
@@ -376,14 +395,18 @@ class _Bars extends StatelessWidget {
             for (final v in vals)
               Expanded(
                   child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 1),
-                      child: Container(
-                          height: math.max(2.0, h * v / maxV),
-                          decoration: BoxDecoration(
-                              color: v > budgetDay && budgetDay > 0
-                                  ? c.danger
-                                  : c.accent,
-                              borderRadius: BorderRadius.circular(2))))),
+                      padding:
+                          EdgeInsets.symmetric(horizontal: slots > 14 ? 1 : 8),
+                      child: v == null
+                          ? const SizedBox.shrink()
+                          : Container(
+                              height: math.max(2.0, h * v / maxV),
+                              decoration: BoxDecoration(
+                                  color: v > budgetDay && budgetDay > 0
+                                      ? c.danger
+                                      : c.accent,
+                                  borderRadius: const BorderRadius.vertical(
+                                      top: Radius.circular(4)))))),
           ]),
         ]),
       ),

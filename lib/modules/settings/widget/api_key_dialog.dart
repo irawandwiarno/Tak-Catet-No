@@ -166,7 +166,6 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final hasText = _ctrl.text.trim().isNotEmpty;
     const noBorder = OutlineInputBorder(
         borderSide: BorderSide.none,
@@ -212,11 +211,11 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
                 width: 40,
                 height: 40,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFF59E0B).withValues(alpha: .14),
+                  color: tinted(const Color(0xFFF59E0B)).withValues(alpha: .14),
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: const Icon(Icons.key_rounded,
-                    color: Color(0xFFF59E0B), size: 22),
+                child: Icon(Icons.key_rounded,
+                    color: tinted(const Color(0xFFF59E0B)), size: 22),
               ),
               const Spacer(),
               IconButton(
@@ -229,7 +228,7 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
             const SizedBox(height: 14),
             Text('Penyedia & API key',
                 style: TextStyle(
-                    fontSize: 19,
+                    fontSize: 18,
                     fontWeight: FontWeight.w700,
                     color: c.textPrimary)),
             const SizedBox(height: 4),
@@ -351,7 +350,7 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
                         Expanded(
                           child: Text(_message,
                               style: TextStyle(
-                                  fontSize: 12.5, color: statusColor)),
+                                  fontSize: 13, color: statusColor)),
                         ),
                       ]),
                     ),
@@ -378,8 +377,7 @@ class _ApiKeyDialogState extends State<ApiKeyDialog> {
                   style: FilledButton.styleFrom(
                     minimumSize: const Size.fromHeight(48),
                     backgroundColor: c.accent,
-                    foregroundColor:
-                        dark ? const Color(0xFF0B0F14) : Colors.white,
+                    foregroundColor: c.onAccent,
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14)),
                   ),

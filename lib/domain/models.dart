@@ -132,6 +132,18 @@ class BudgetPlan {
         for (final c in overflowOrder) c == 'allowance' ? walletCode : c,
       ];
 
+  /// Urutan dana untuk pengeluaran bertanggal [eff] (tanggal efektif).
+  /// Bila [eff] jatuh di periode yang sudah ditutup (sebelum [openStart]),
+  /// sisa jatah periode itu sudah disapu ke Tabungan / hangus → jatah yang
+  /// berjalan tidak ikut dibebani (mulai dari Tabungan). Kecuali kebijakan
+  /// sisa 'carryover': sisanya memang masih ada di jatah.
+  List<String> fundingOrderOn(DateTime eff, DateTime? openStart) =>
+      openStart != null &&
+              eff.isBefore(openStart) &&
+              leftoverPolicy != 'carryover'
+          ? [for (final w in fundingOrder) if (w != walletCode) w]
+          : fundingOrder;
+
   /// Nama tampilan: nama kustom, atau label tipe tanpa awalan "Jatah ".
   String get displayName {
     final n = name?.trim() ?? '';

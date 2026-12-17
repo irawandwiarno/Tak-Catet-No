@@ -279,10 +279,14 @@ class _QuickAction extends StatelessWidget {
   Widget build(BuildContext context) => OutlinedButton.icon(
         onPressed: onTap,
         icon: Icon(icon, size: 18),
-        label: Text(label,
-            style: const TextStyle(fontSize: 12),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis),
+        // Huruf besar (aksesibilitas): perkecil label agar tetap utuh,
+        // bukan terpotong "Pengelua…".
+        // (OutlinedButton.icon sudah membungkus label dengan Flexible.)
+        label: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(label,
+              style: const TextStyle(fontSize: AppText.caption), maxLines: 1),
+        ),
         style: OutlinedButton.styleFrom(
             minimumSize: const Size(0, 44),
             padding: const EdgeInsets.symmetric(horizontal: 8)),

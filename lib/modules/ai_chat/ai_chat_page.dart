@@ -2130,9 +2130,7 @@ class _ChatPanelState extends State<ChatPanel> {
           final m = _chat.messages[i];
           final isUser = m.role == 'user';
           final fg = isUser
-              ? (Theme.of(context).brightness == Brightness.dark
-                  ? const Color(0xFF0B0F14)
-                  : Colors.white)
+              ? c.onAccent
               : (m.error ? c.warning : c.textPrimary);
           return Column(
               crossAxisAlignment:
@@ -2374,7 +2372,7 @@ class _ChatPanelState extends State<ChatPanel> {
                             ? Icons.stop_rounded
                             : Icons.arrow_upward_rounded,
                         color: enabled
-                            ? (dark ? const Color(0xFF0B0F14) : Colors.white)
+                            ? c.onAccent
                             : c.textMuted),
                   ),
                 );
@@ -2635,7 +2633,7 @@ class _QuoteBox extends StatelessWidget {
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                  fontSize: 12.5, color: color.withValues(alpha: .85))),
+                  fontSize: 13, color: color.withValues(alpha: .85))),
         ),
         if (onClose != null)
           InkWell(
@@ -2682,7 +2680,7 @@ class _ReceiptSourceSheet extends StatelessWidget {
           alignment: Alignment.centerLeft,
           child: Text(
               'Teks dibaca di perangkat, lalu hanya teksnya yang dikirim ke AI untuk dirapikan. Foto tidak disimpan.',
-              style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+              style: TextStyle(fontSize: 13, color: c.textMuted)),
         ),
       ),
       Container(
@@ -2831,7 +2829,7 @@ class ModelChip extends StatelessWidget {
                   child: Text(prettyModel(chat.aiModel.value),
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                          fontSize: 12.5,
+                          fontSize: 13,
                           fontWeight: FontWeight.w600,
                           color: c.textSecondary)),
                 ),
@@ -3055,7 +3053,8 @@ class DraftCard extends StatelessWidget {
               'savings': core.savings.value,
               'main': core.main.value
             },
-            order: pocket.plan.fundingOrder,
+            order: pocket.plan.fundingOrderOn(
+                dOnly(d.date), pocket.period?.startDate),
             allowMainOverdraft: pocket.plan.allowMainOverdraft,
             savingsAbsorbs: core.savingsMinus.value && target.single == null);
         parts = r.isShortage
@@ -3079,7 +3078,6 @@ class DraftCard extends StatelessWidget {
         }
       }
 
-      final dark = Theme.of(context).brightness == Brightness.dark;
       final danger = d.action == 'delete';
       final title = danger
           ? 'Batalkan transaksi'
@@ -3101,7 +3099,7 @@ class DraftCard extends StatelessWidget {
         tint = c.success;
       } else if (cat != null) {
         icon = iconFor(cat['icon'] as String);
-        tint = Color(cat['color'] as int);
+        tint = tinted(Color(cat['color'] as int));
       } else {
         icon = Icons.receipt_long_rounded;
         tint = c.accent;
@@ -3164,7 +3162,7 @@ class DraftCard extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 14,
                         fontWeight: FontWeight.w600,
                         color: c.textSecondary)),
               ),
@@ -3213,7 +3211,7 @@ class DraftCard extends StatelessWidget {
                         const SizedBox(width: 6),
                         Text(pocket.name,
                             style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 fontWeight: FontWeight.w600,
                                 color: c.textPrimary)),
                         if (st == 'pending')
@@ -3244,7 +3242,7 @@ class DraftCard extends StatelessWidget {
                           alignment: Alignment.centerLeft,
                           child: Text('Rincian item · ketuk untuk ubah',
                               style: TextStyle(
-                                  fontSize: 11.5, color: c.textMuted)),
+                                  fontSize: 12, color: c.textMuted)),
                         ),
                       ),
                     for (var i = 0; i < d.items!.length; i++)
@@ -3262,12 +3260,12 @@ class DraftCard extends StatelessWidget {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                      fontSize: 13.5, color: c.textPrimary)),
+                                      fontSize: 14, color: c.textPrimary)),
                             ),
                             const SizedBox(width: 8),
                             Text(Money.fmt(d.items![i].amount),
                                 style: TextStyle(
-                                    fontSize: 13.5,
+                                    fontSize: 14,
                                     fontWeight: FontWeight.w600,
                                     color: d.items![i].amount < 0
                                         ? c.success
@@ -3303,7 +3301,7 @@ class DraftCard extends StatelessWidget {
                         child: Text(
                             'Periksa nominal: angka struk meragukan. OCR bisa salah baca (mis. angka 0 bergaris terbaca 8). Bandingkan dengan struk, lalu Ubah bila perlu.',
                             style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 13,
                                 height: 1.3,
                                 color: c.textPrimary)),
                       ),
@@ -3313,7 +3311,7 @@ class DraftCard extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Text('Dana lama dikoreksi ke dompet asal.',
-                    style: TextStyle(color: c.textMuted, fontSize: 12.5)),
+                    style: TextStyle(color: c.textMuted, fontSize: 13)),
               ),
             if (parts.isNotEmpty) ...[
               const SizedBox(height: 4),
@@ -3361,9 +3359,7 @@ class DraftCard extends StatelessWidget {
                       minimumSize: const Size.fromHeight(42),
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       backgroundColor: danger ? c.danger : c.accent,
-                      foregroundColor: danger || !dark
-                          ? Colors.white
-                          : const Color(0xFF0B0F14),
+                      foregroundColor: danger ? Colors.white : c.onAccent,
                       shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12)),
                     ),
@@ -3439,7 +3435,7 @@ class _SourceBadge extends StatelessWidget {
           const SizedBox(width: 4),
           Text(local ? 'Lokal' : 'AI',
               style: TextStyle(
-                  fontSize: 11.5, fontWeight: FontWeight.w700, color: color)),
+                  fontSize: 12, fontWeight: FontWeight.w700, color: color)),
         ]),
       ),
     );
@@ -3552,7 +3548,7 @@ class _ThinkingBubbleState extends State<ThinkingBubble>
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                                fontSize: 13.5, fontWeight: FontWeight.w600)),
+                                fontSize: 14, fontWeight: FontWeight.w600)),
                       ),
                     ),
                   ),
@@ -3560,7 +3556,7 @@ class _ThinkingBubbleState extends State<ThinkingBubble>
                     const SizedBox(width: 8),
                     Text('${_secs}d',
                         style: TextStyle(
-                            fontSize: 11.5,
+                            fontSize: 12,
                             color: c.textMuted,
                             fontFeatures: const [
                               ui.FontFeature.tabularFigures()

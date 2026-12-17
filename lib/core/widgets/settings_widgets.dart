@@ -79,6 +79,7 @@ class SettingsTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
+    final tint = tinted(this.tint);
     return Opacity(
       opacity: enabled ? 1 : .45,
       child: InkWell(
@@ -111,8 +112,7 @@ class SettingsTile extends StatelessWidget {
                         child: Text(subtitle!,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                            style:
-                                TextStyle(fontSize: 12.5, color: c.textMuted)),
+                            style: TextStyle(fontSize: 13, color: c.textMuted)),
                       ),
                   ]),
             ),
@@ -313,7 +313,7 @@ Future<T?> showChoiceSheet<T>({
                                 padding: const EdgeInsets.only(top: 2),
                                 child: Text(o.description!,
                                     style: TextStyle(
-                                        fontSize: 12.5, color: c.textMuted)),
+                                        fontSize: 13, color: c.textMuted)),
                               ),
                           ]),
                     ),
@@ -333,4 +333,51 @@ Future<T?> showChoiceSheet<T>({
     }),
     isScrollControlled: true,
   );
+}
+
+/// Pemilih palet warna: tiga bulatan contoh, yang aktif diberi centang.
+class PaletteSwatches extends StatelessWidget {
+  const PaletteSwatches(
+      {super.key, required this.value, required this.onChanged});
+  final AppPalette value;
+  final ValueChanged<AppPalette> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      for (final p in AppPalette.values)
+        Semantics(
+          button: true,
+          selected: p == value,
+          label: 'Warna ${p.label}',
+          child: InkResponse(
+            onTap: () => onChanged(p),
+            radius: 22,
+            child: SizedBox(
+              width: 44,
+              height: 44,
+              child: Center(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    color: p.swatch,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                        color: p == value ? c.textPrimary : Colors.transparent,
+                        width: 2),
+                  ),
+                  child: p == value
+                      ? const Icon(Icons.check_rounded,
+                          size: 16, color: Colors.white)
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        ),
+    ]);
+  }
 }

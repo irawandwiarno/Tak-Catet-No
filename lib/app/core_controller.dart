@@ -45,6 +45,7 @@ class CoreController extends GetxController with WidgetsBindingObserver {
   final pendingReport = Rxn<RolloverReport>();
   final clockBlocked = false.obs;
   final themeMode = ThemeMode.system.obs;
+  final palette = AppPalette.classic.obs;
   final privacy = false.obs;
   final categories = <Map<String, Object?>>[].obs;
   final tick = 0.obs;
@@ -132,6 +133,8 @@ class CoreController extends GetxController with WidgetsBindingObserver {
         ? ThemeMode.light
         : (t == 'dark' ? ThemeMode.dark : ThemeMode.system);
     privacy.value = (await engine.getSetting('privacy_blur')) == 'true';
+    palette.value =
+        AppPalette.parse(await engine.getSetting(AppPalette.settingKey));
     savingsMinus.value = (await engine.getSetting(JatahEngine.shortfallKey)) ==
         JatahEngine.shortfallSavingsMinus;
   }
@@ -154,6 +157,11 @@ class CoreController extends GetxController with WidgetsBindingObserver {
         m == ThemeMode.light
             ? 'light'
             : (m == ThemeMode.dark ? 'dark' : 'system'));
+  }
+
+  Future<void> setPalette(AppPalette p) async {
+    palette.value = p;
+    await engine.setSetting(AppPalette.settingKey, p.name);
   }
 
   Future<void> setPrivacy(bool v) async {

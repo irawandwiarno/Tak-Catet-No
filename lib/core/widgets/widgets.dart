@@ -219,16 +219,23 @@ class AppToast {
   static void _show(String m, IconData icon,
       {String? actionLabel, VoidCallback? onAction}) {
     Get.closeAllSnackbars();
+    // Permukaan terbalik dari palet aktif (gelap di tema terang & sebaliknya).
+    final ctx = Get.context;
+    final c = ctx == null ? AppColors.light : AppColors.of(ctx);
+    final bg = c.textPrimary;
+    final fg = c.bg;
     Get.rawSnackbar(
       messageText: Text(m,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(color: Colors.white)),
-      icon: Icon(icon, color: Colors.white),
-      backgroundColor: const Color(0xFF111827),
-      margin: const EdgeInsets.all(16),
-      borderRadius: 14,
-      duration: const Duration(seconds: 5),
+          style: TextStyle(color: fg, fontSize: AppText.body)),
+      icon: Icon(icon, color: fg),
+      backgroundColor: bg,
+      // Di atas: tidak menutupi tombol Simpan / navigasi bawah.
+      snackPosition: SnackPosition.TOP,
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      borderRadius: AppRadius.md,
+      duration: const Duration(seconds: 4),
       mainButton: actionLabel == null
           ? null
           : TextButton(
@@ -237,8 +244,7 @@ class AppToast {
                 onAction?.call();
               },
               child: Text(actionLabel,
-                  style: const TextStyle(
-                      color: Colors.white, fontWeight: FontWeight.w700))),
+                  style: TextStyle(color: fg, fontWeight: FontWeight.w700))),
     );
   }
 }
@@ -253,8 +259,12 @@ Future<bool> confirmDialog(String title, String body,
       TextButton(
           onPressed: () => Get.back(result: true),
           child: Text(ok,
-              style:
-                  danger ? const TextStyle(color: Color(0xFFDC2626)) : null)),
+              style: danger
+                  ? TextStyle(
+                      color: Get.context == null
+                          ? AppColors.light.danger
+                          : AppColors.of(Get.context!).danger)
+                  : null)),
     ],
   ));
   return r ?? false;

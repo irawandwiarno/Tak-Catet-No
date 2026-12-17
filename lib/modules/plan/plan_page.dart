@@ -609,7 +609,7 @@ class PocketEditPage extends StatelessWidget {
                   )),
               const SizedBox(height: 18),
               Text('Nominal per periode',
-                  style: TextStyle(fontSize: 12.5, color: c.textMuted)),
+                  style: TextStyle(fontSize: 13, color: c.textMuted)),
               AmountField(
                   controller: p.amountCtrl,
                   autofocus: false,
@@ -620,7 +620,7 @@ class PocketEditPage extends StatelessWidget {
                     days <= 1
                         ? 'Diisi dari Utama setiap hari'
                         : '≈ ${Money.fmt((p.amount.value / days).round())} per hari · diisi dari Utama',
-                    style: TextStyle(fontSize: 12.5, color: c.textMuted));
+                    style: TextStyle(fontSize: 13, color: c.textMuted));
               }),
               const SizedBox(height: 12),
               Obx(() => QuickChips(
@@ -779,10 +779,7 @@ class PocketEditPage extends StatelessWidget {
                 style: FilledButton.styleFrom(
                   minimumSize: const Size.fromHeight(52),
                   backgroundColor: c.accent,
-                  foregroundColor:
-                      Theme.of(context).brightness == Brightness.dark
-                          ? const Color(0xFF0B0F14)
-                          : Colors.white,
+                  foregroundColor: c.onAccent,
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(16)),
                 ),

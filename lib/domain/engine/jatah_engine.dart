@@ -679,7 +679,7 @@ class JatahEngine {
         single: single,
         targetWallet: d.walletCode,
         balances: await balances(txn),
-        order: plan.fundingOrder,
+        order: plan.fundingOrderOn(eff, open?.startDate),
         allowMainOverdraft: plan.allowMainOverdraft);
     if (alloc.isShortage) return PostResult.shortage(alloc.shortage);
 
